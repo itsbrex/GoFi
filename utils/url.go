@@ -11,6 +11,18 @@ import (
 	"github.com/d-fi/GoFi/logger"
 )
 
+// StatusError reports that the size check got an HTTP status that is not a
+// success. The headers come with it: a server that asks for a pause names the
+// deadline there.
+type StatusError struct {
+	Status int
+	Header http.Header
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("received non-success status code: %d", e.Status)
+}
+
 // CheckURLFileSize performs a HEAD request to check the availability of a URL
 // and returns the content length if available.
 // The timeout parameter is optional. If nil, it defaults to 10 seconds.
@@ -43,7 +55,7 @@ func CheckURLFileSize(ctx context.Context, url string, timeout *time.Duration) (
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		logger.Debug("Non-success status code: %d", resp.StatusCode)
-		return 0, fmt.Errorf("received non-success status code: %d", resp.StatusCode)
+		return 0, &StatusError{Status: resp.StatusCode, Header: resp.Header}
 	}
 
 	contentLength := resp.ContentLength

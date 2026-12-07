@@ -462,7 +462,5 @@ func GetClientFromToken(ctx context.Context, token *oauth2.Token, config *Config
 	if oauthCfg == nil {
 		return nil, errors.New("oauth2 config within spotify config is nil")
 	}
-	httpClient := oauthCfg.Client(ctx, token)
-	client := spotify.New(httpClient)
-	return client, nil
+	return apiClient(oauthCfg.Client(ctx, token)), nil
 }

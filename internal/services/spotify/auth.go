@@ -170,8 +170,7 @@ func (s *AuthService) clientFromToken(ctx context.Context, token *oauth2.Token) 
 		return nil, fmt.Errorf("spotify token refresh failed: %w", err)
 	}
 
-	httpClient := oauth2.NewClient(ctx, oauth2.ReuseTokenSource(refreshed, source))
-	return spotify.New(httpClient), nil
+	return apiClient(oauth2.NewClient(ctx, oauth2.ReuseTokenSource(refreshed, source))), nil
 }
 
 // GetAuthURL generates the Spotify authorization URL for the user to visit.
@@ -409,7 +408,7 @@ func (s *AuthService) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create a client using the new token
-	client := spotify.New(s.authenticator.Client(ctx, token))
+	client := apiClient(s.authenticator.Client(ctx, token))
 
 	// Send success message to browser
 	w.Header().Set("Content-Type", "text/html")

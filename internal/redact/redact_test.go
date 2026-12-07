@@ -49,7 +49,7 @@ func TestAnErrorLosesTheSecretPartsOfItsLinkAndKeepsItsKind(t *testing.T) {
 	}
 	// An error that wraps the failed request is cut down as well.
 	inside := &url.Error{Op: "Head", URL: "https://cdnt-proxy-b.dzcdn.net/api/1/TOKEN", Err: context.Canceled}
-	Error(&outer{inside})
+	_ = Error(&outer{inside})
 	if strings.Contains(inside.Error(), "TOKEN") {
 		t.Fatalf("text: %s", inside)
 	}

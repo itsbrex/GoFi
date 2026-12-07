@@ -78,7 +78,12 @@ func DownloadAlbumCover(albumPicture string, albumCoverSize int) ([]byte, error)
 	}
 	if resp.StatusCode() < http.StatusOK || resp.StatusCode() >= http.StatusMultipleChoices {
 		logger.Debug("Failed to download album cover: %s", resp.Status())
-		return nil, fmt.Errorf("failed to download album cover: %s", resp.Status())
+		// The error keeps its kind: a pause with its deadline, or the status.
+		refused := request.Refused(resp.StatusCode(), resp.Header())
+		if refused == nil {
+			refused = &request.StatusError{Status: resp.StatusCode()}
+		}
+		return nil, fmt.Errorf("failed to download album cover: %w", refused)
 	}
 
 	data := resp.Body()

@@ -28,6 +28,9 @@ var (
 	// transferMinBytesPerSecond is the most one attempt may take in total.
 	transferBaseLimit               = 5 * time.Minute
 	transferMinBytesPerSecond int64 = 16 * 1024
+	// transferRetryPause is the pause before a second try. Each further try
+	// waits that much longer.
+	transferRetryPause = time.Second
 )
 
 // ErrTransferStalled means the server stopped sending. The attempt is retried.
@@ -80,7 +83,12 @@ func downloadAudio(ctx context.Context, track *TrackDownloadUrl, out *os.File, p
 		if !retry || attempt == audioTransferAttempts {
 			return fmt.Errorf("audio transfer failed after %d attempt(s): %w", attempt, err)
 		}
-		delay := time.Duration(attempt) * time.Second
+		delay := time.Duration(attempt) * transferRetryPause
+		var limited *request.RateLimitError
+		if errors.As(err, &limited) {
+			// The server named the time for the next try.
+			delay = max(time.Until(limited.RetryAfter), 0)
+		}
 		logger.Warn("Audio transfer interrupted; retrying %d/%d in %s: %v", attempt+1, audioTransferAttempts, delay, err)
 		timer := time.NewTimer(delay)
 		select {
@@ -116,10 +124,7 @@ func downloadAudioAttempt(ctx context.Context, track *TrackDownloadUrl, out *os.
 	}
 	defer resp.RawBody().Close()
 	if status := resp.StatusCode(); status != http.StatusOK {
-		retry := status == http.StatusRequestTimeout || status == http.StatusTooManyRequests ||
-			status == http.StatusInternalServerError || status == http.StatusBadGateway ||
-			status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
-		return retry, fmt.Errorf("audio server returned HTTP %d (%s)", status, http.StatusText(status))
+		return refusedTransfer(status, resp.Header())
 	}
 	total := resp.RawResponse.ContentLength
 	if total <= 0 {
@@ -162,6 +167,30 @@ func downloadAudioAttempt(ctx context.Context, track *TrackDownloadUrl, out *os.
 			return retryableTransferError(readErr), readErr
 		}
 	}
+}
+
+// maxTransferPause is the longest deadline of the audio server that a
+// transfer waits out itself. A later one ends the transfer and travels with
+// the error, so that the caller can wait for it.
+const maxTransferPause = 30 * time.Second
+
+// refusedTransfer reads an answer of the audio server that is not the file,
+// and says whether another try is worth it. The error keeps its kind: a pause
+// with the deadline the server named, or the status.
+func refusedTransfer(status int, header http.Header) (retry bool, err error) {
+	refused := request.Refused(status, header)
+	var limited *request.RateLimitError
+	switch {
+	case errors.As(refused, &limited):
+		retry = !limited.RetryAfter.IsZero() && time.Until(limited.RetryAfter) <= maxTransferPause
+	case refused == nil:
+		// Not an error status, and not the file either.
+		refused = &request.StatusError{Status: status}
+	default:
+		retry = status == http.StatusRequestTimeout || status == http.StatusInternalServerError ||
+			status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+	}
+	return retry, fmt.Errorf("audio server: %w", refused)
 }
 
 func retryableTransferError(err error) bool {

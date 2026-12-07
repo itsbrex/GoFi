@@ -114,6 +114,10 @@ func TestClassifyTable(t *testing.T) {
 		{"deezer check: firewall page", wrap(&auth.CheckStatusError{Status: 403}), Provider},
 		{"deezer check: rate limit", wrap(&auth.CheckStatusError{Status: 429, RetryAfter: "600"}), RateLimited},
 		{"no stored spotify sign-in", wrap(fmt.Errorf("%w (run 'gofi auth spotify')", spotify.ErrNoToken)), AuthRequired},
+		{"deezer server error", wrap(&request.StatusError{Status: 503}), Provider},
+		{"deezer firewall page", wrap(&request.StatusError{Status: 403}), Provider},
+		{"an answer that cannot be read", wrap(fmt.Errorf("%w: media service: no data", request.ErrBadAnswer)), Provider},
+		{"a sign-in demand beside an error status", wrap(fmt.Errorf("%w (NEED_USER_AUTH_REQUIRED): %w", request.ErrAuthRequired, &request.StatusError{Status: 403})), AuthRequired},
 		{"anything else", errors.New("something odd"), Other},
 		{"explicit class wins", wrap(&Error{Class: Configuration, Err: context.DeadlineExceeded}), Configuration},
 	}
@@ -139,6 +143,19 @@ func TestProviderIsReadFromTheError(t *testing.T) {
 	assert.Equal(t, "deezer", ProviderOf(fmt.Errorf("x: %w", &auth.CheckStatusError{Status: 503})))
 	assert.Equal(t, "spotify", ProviderOf(fmt.Errorf("x: %w", spotify.ErrNoToken)))
 	assert.Empty(t, ProviderOf(errors.New("plain")))
+}
+
+func TestAPauseNamesTheProviderThatAskedForIt(t *testing.T) {
+	deadline := time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC)
+
+	// Every call of the request package goes to Deezer.
+	assert.Equal(t, "deezer", ProviderOf(fmt.Errorf("x: %w", &request.RateLimitError{RetryAfter: deadline})))
+
+	// Spotify's pause carries the same deadline type, beside Spotify's own error.
+	spotifyPause := fmt.Errorf("x: %w", fmt.Errorf("%w: %w", spotifyapi.Error{Message: "Spotify", Status: 429}, &request.RateLimitError{RetryAfter: deadline}))
+	assert.Equal(t, "spotify", ProviderOf(spotifyPause))
+	assert.Equal(t, RateLimited, Classify(spotifyPause))
+	assert.Equal(t, deadline, RetryAfter(spotifyPause))
 }
 
 func TestExitCodes(t *testing.T) {

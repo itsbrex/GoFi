@@ -14,6 +14,39 @@ import (
 // until InitDeezerAPI succeeds again.
 var ErrAuthRequired = errors.New("sign-in to Deezer required")
 
+// ErrBadAnswer reports that a provider answered a call with something that is
+// not an answer to it: a page of another kind, or data of another shape. The
+// call may work later. Check for it with errors.Is.
+var ErrBadAnswer = errors.New("the provider's answer could not be read")
+
+// StatusError reports that a provider answered a call with an HTTP error
+// status. "Too many requests" is not one of them: that is a RateLimitError.
+type StatusError struct {
+	Status int
+}
+
+func (e *StatusError) Error() string {
+	return "the provider answered HTTP " + strconv.Itoa(e.Status) + " " + http.StatusText(e.Status)
+}
+
+// Refused reads the status of an answer as the failure of the call. A good
+// status gives nil. "Too many requests" gives a RateLimitError with the
+// provider's deadline, when it named one. Any other error status gives a
+// StatusError.
+func Refused(status int, header http.Header) error {
+	switch {
+	case status == http.StatusTooManyRequests:
+		limited := &RateLimitError{}
+		if deadline, ok := ParseRetryAfter(header.Get("Retry-After"), now()); ok {
+			limited.RetryAfter = deadline
+		}
+		return limited
+	case status >= http.StatusBadRequest:
+		return &StatusError{Status: status}
+	}
+	return nil
+}
+
 // RateLimitError reports that the provider asked the caller to slow down.
 type RateLimitError struct {
 	// RetryAfter is the provider's deadline: no new call before this time.

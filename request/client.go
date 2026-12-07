@@ -98,7 +98,7 @@ func newClient() *resty.Client {
 		SetRetryMaxWaitTime(5 * time.Second).
 		SetPreRequestHook(addDeezerCredentials).
 		SetLogger(libraryLog{}).
-		OnError(func(_ *resty.Request, err error) { redact.Error(err) })
+		OnError(func(_ *resty.Request, err error) { _ = redact.Error(err) })
 }
 
 // libraryLog takes what the HTTP library says about a call, such as each
@@ -219,7 +219,7 @@ func start(arl string) (string, error) {
 func ping(arl string) (string, error) {
 	if len(arl) < 100 {
 		logger.Debug("Invalid ARL length: %d", len(arl))
-		return "", fmt.Errorf("invalid arl, length should be long enough; you have provided %d characters", len(arl))
+		return "", fmt.Errorf("%w: the saved session is too short to be one (%d characters)", ErrAuthRequired, len(arl))
 	}
 
 	ctx, cancel := APIContext(base())
@@ -234,16 +234,16 @@ func ping(arl string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to initialize Deezer API: %w", err)
 	}
-	if resp.IsError() {
-		return "", fmt.Errorf("received error response from Deezer: %v", resp.Status())
+	if refused := Refused(resp.StatusCode(), resp.Header()); refused != nil {
+		return "", refused
 	}
 
 	var data UserData
 	if err := json.Unmarshal(resp.Body(), &data); err != nil {
-		return "", fmt.Errorf("failed to parse Deezer API response: %v", err)
+		return "", fmt.Errorf("%w: %v", ErrBadAnswer, err)
 	}
 	if data.Results.Session == "" {
-		return "", fmt.Errorf("failed to retrieve session from API response")
+		return "", fmt.Errorf("%w: no session in it", ErrBadAnswer)
 	}
 	return data.Results.Session, nil
 }
