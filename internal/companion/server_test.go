@@ -16,7 +16,11 @@ import (
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	root := t.TempDir()
+	// The service compares real paths; on macOS the temporary folder is behind a link.
+	root, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
 	token := filepath.Join(root, "token")
 	if e := os.WriteFile(token, []byte(strings.Repeat("a", 64)), 0600); e != nil {
 		t.Fatal(e)
@@ -99,7 +103,7 @@ func TestQueueIdempotencyAndRestart(t *testing.T) {
 			t.Fatalf("%d %s", w.Code, w.Body.String())
 		}
 	}
-	if len(s.jobs) != 1 || len(s.queue) != 1 {
+	if len(s.jobs) != 1 || s.jobs[0].Status != "queued" {
 		t.Fatal("duplicate job created")
 	}
 	info, _ := os.Stat(filepath.Join(s.cfg.StateDir, "jobs.json"))
@@ -110,7 +114,7 @@ func TestQueueIdempotencyAndRestart(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if restarted.jobs[0].Status != "interrupted" || len(restarted.queue) != 0 {
+	if restarted.jobs[0].Status != "interrupted" || restarted.step() {
 		t.Fatal("replayed interrupted job")
 	}
 	w := request(s, "POST", "/api/jobs/"+s.jobs[0].ID+"/cancel", "{}", "Bearer "+s.token, s.cfg.Origin, "1")
@@ -160,7 +164,7 @@ func TestHistoryCannotExecuteArbitraryCommands(t *testing.T) {
 	body := map[string]any{"url": "https://www.deezer.com/track/1;touch", "key": "1234567890123456"}
 	b, _ := json.Marshal(body)
 	w := request(s, "POST", "/api/jobs", string(b), "Bearer "+s.token, s.cfg.Origin, "1")
-	if w.Code != 422 || len(s.queue) != 0 {
+	if w.Code != 422 || len(s.jobs) != 0 {
 		t.Fatal("unsafe request queued")
 	}
 }
@@ -184,7 +188,7 @@ def command_state(binary, args, cwd, env, runner):
 	if e = os.WriteFile(s.cfg.AuthHelper, []byte(fixture), 0600); e != nil {
 		t.Fatal(e)
 	}
-	a := s.checkAuth(context.Background(), false)
+	a := s.checkAuth(context.Background(), []string{"deezer", "spotify"}, checkPoll)
 	if authenticated(a, "deezer") || !authenticated(a, "spotify") {
 		t.Fatalf("checks were coupled: %v", a)
 	}
@@ -287,7 +291,8 @@ func TestCanceledQueueCannotBlockNewRequest(t *testing.T) {
 	s := testServer(t)
 	source, _ := parseSource("https://www.deezer.com/track/123")
 	s.previews[source.URL] = Preview{Source: source, Title: "Track", Tracks: []Track{{ID: "123", Title: "Track"}}, Total: 1, At: time.Now()}
-	for i := 0; i < cap(s.queue); i++ {
+	// Ten requests, each canceled at once: none of them is waiting any more.
+	for i := range 10 {
 		body := fmt.Sprintf(`{"url":%q,"key":"request-number-%04d"}`, source.URL, i)
 		w := request(s, "POST", "/api/jobs", body, "Bearer "+s.token, "", "1")
 		if w.Code != 202 {
@@ -296,6 +301,13 @@ func TestCanceledQueueCannotBlockNewRequest(t *testing.T) {
 		w = request(s, "POST", "/api/jobs/"+s.jobs[0].ID+"/cancel", "{}", "Bearer "+s.token, "", "1")
 		if w.Code != 200 {
 			t.Fatal(w.Code)
+		}
+	}
+	// Ten more are accepted and wait. The one after that is told to come back, promptly.
+	for i := range 10 {
+		body := fmt.Sprintf(`{"url":%q,"key":"request-waiting-%04d"}`, source.URL, i)
+		if w := request(s, "POST", "/api/jobs", body, "Bearer "+s.token, "", "1"); w.Code != 202 {
+			t.Fatalf("canceled jobs filled the queue: %d %s", w.Code, w.Body.String())
 		}
 	}
 	done := make(chan int, 1)

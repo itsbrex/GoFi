@@ -150,6 +150,19 @@ func deezerTrack(m map[string]any) Track {
 	return Track{itemID(m), str(m, "title"), str(obj(m, "artist"), "name"), str(m, "isrc"), number(m, "duration")}
 }
 
+// spotifyAccess reads the access token gofi keeps for Spotify.
+func spotifyAccess() (string, error) {
+	home, _ := os.UserHomeDir()
+	b, e := os.ReadFile(filepath.Join(home, ".config/gofi/spotify_token.json"))
+	var t struct {
+		Access string `json:"access_token"`
+	}
+	if e != nil || json.Unmarshal(b, &t) != nil || t.Access == "" {
+		return "", errProvider
+	}
+	return t.Access, nil
+}
+
 func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 	source, e := parseSource(raw)
 	if e != nil {
@@ -165,19 +178,31 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if source.Service == "spotify" {
-		auth, _ := s.authStatus(false)
-		if !authenticated(auth, "spotify") {
+		// Right after a start the first sign-in check has not answered yet:
+		// wait for it instead of reporting a problem that is not one.
+		if !authenticated(s.waitAuth(ctx, 8*time.Second), "spotify") {
 			return p, errors.New("Spotify needs attention. Open Connections and check your session.")
 		}
-		home, _ := os.UserHomeDir()
-		b, e := os.ReadFile(filepath.Join(home, ".config/gofi/spotify_token.json"))
-		var t struct {
-			Access string `json:"access_token"`
+		access, e := spotifyAccess()
+		if e != nil {
+			return p, e
 		}
-		if e != nil || json.Unmarshal(b, &t) != nil || t.Access == "" {
-			return p, errProvider
+		renewed := false
+		get := func(target string) (map[string]any, error) {
+			d, e := s.getJSON(ctx, target, access)
+			if !errors.Is(e, errUnauthorized) || renewed {
+				return d, e
+			}
+			// The short-lived access token ran out. One check renews the
+			// stored token; then the request is made once more.
+			renewed = true
+			s.checkAuth(ctx, []string{"spotify"}, checkPlain)
+			if fresh, e := spotifyAccess(); e == nil {
+				access = fresh
+			}
+			return s.getJSON(ctx, target, access)
 		}
-		d, e := curlJSON(ctx, "https://api.spotify.com/v1/"+source.Kind+"s/"+source.ID, t.Access)
+		d, e := get("https://api.spotify.com/v1/" + source.Kind + "s/" + source.ID)
 		if e != nil {
 			return p, e
 		}
@@ -218,14 +243,14 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 				if next == "" {
 					break
 				}
-				page, e = curlJSON(ctx, next, t.Access)
+				page, e = get(next)
 				if e != nil {
 					return p, e
 				}
 			}
 		}
 	} else {
-		d, e := curlJSON(ctx, "https://api.deezer.com/"+source.Kind+"/"+source.ID, "")
+		d, e := s.getJSON(ctx, "https://api.deezer.com/"+source.Kind+"/"+source.ID, "")
 		if e != nil {
 			return p, e
 		}
@@ -256,7 +281,7 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 					break
 				}
 				next = strings.Replace(next, "http://api.deezer.com/", "https://api.deezer.com/", 1)
-				page, e = curlJSON(ctx, next, "")
+				page, e = s.getJSON(ctx, next, "")
 				if e != nil {
 					return p, e
 				}

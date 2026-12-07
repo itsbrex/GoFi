@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net/http"
 	"net/url"
@@ -15,12 +17,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/d-fi/GoFi/internal/failure"
 )
 
 type File struct {
@@ -33,6 +38,11 @@ type File struct {
 	Size     int64     `json:"size"`
 	Modified time.Time `json:"modified"`
 }
+
+// Job is one requested download. It waits as queued, retry_wait (the provider
+// could not be used; it tries again by itself) or needs_auth (a sign-in is
+// missing; it continues when the sign-in is back). It runs as running. Every
+// other state is kept until someone acts.
 type Job struct {
 	ID        string    `json:"id"`
 	Key       string    `json:"key"`
@@ -44,7 +54,77 @@ type Job struct {
 	Total     int       `json:"total"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// Why the job waits or ended, as a fixed word: auth_required, network,
+	// rate_limited, provider_error, retries_exhausted, account_cannot_stream,
+	// configuration, disk_full, interrupted, stopped.
+	Reason string `json:"reason,omitempty"`
+	// While the job waits behind a gate: whose gate, the failed tries so far,
+	// the next try, whether that time is the provider's own deadline, and
+	// since when the tries have been failing.
+	Provider  string     `json:"provider,omitempty"`
+	Attempt   int        `json:"attempt,omitempty"`
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
+	Deadline  bool       `json:"deadline,omitempty"`
+	HeldSince *time.Time `json:"held_since,omitempty"`
 	cancel    context.CancelFunc
+}
+
+func waiting(status string) bool {
+	return status == "queued" || status == "retry_wait" || status == "needs_auth"
+}
+
+// providers names the accounts a job needs: Deezer for the audio, and Spotify
+// too when the link is a Spotify link.
+func (j *Job) providers() []string {
+	if j.Preview.Source.Service == "spotify" {
+		return providers
+	}
+	return providers[:1]
+}
+
+// rest puts the job into a state it stays in until someone acts.
+func (j *Job) rest(status, reason, message string) {
+	j.Status, j.Reason, j.Message = status, reason, message
+	j.Provider, j.Attempt, j.RetryAt, j.Deadline, j.HeldSince = "", 0, nil, false, nil
+	j.UpdatedAt = time.Now()
+}
+
+var providerNames = map[string]string{"deezer": "Deezer", "spotify": "Spotify"}
+
+// heldMessage says in one sentence what a waiting job waits for. The page
+// adds the time of the next try.
+func heldMessage(g *gate, provider string) string {
+	name := providerNames[provider]
+	switch {
+	case g.mode == "auth":
+		return name + " sign-in needed. Open Connections and sign in. This download then continues by itself."
+	case g.reason == "network":
+		return name + " could not be reached."
+	case g.reason == "rate_limited":
+		return name + " asked for a pause."
+	}
+	return name + " had a problem."
+}
+
+// heldBy marks the job as waiting behind a closed gate. It reports whether
+// that changed anything.
+func (j *Job) heldBy(g *gate, provider string, now time.Time) bool {
+	status, since := "retry_wait", j.HeldSince
+	if g.mode == "auth" {
+		// Waiting for the person is not a failed try: the 24 hours start afresh.
+		status, since = "needs_auth", nil
+	} else if since == nil {
+		since = &now
+	}
+	if j.Status == status && j.Provider == provider && j.Reason == g.reason && j.Attempt == g.attempt && j.Deadline == g.deadline &&
+		j.RetryAt != nil && j.RetryAt.Equal(g.next) && (j.HeldSince == nil) == (since == nil) {
+		return false
+	}
+	next := g.next
+	j.Status, j.Provider, j.Reason, j.Attempt, j.Deadline, j.RetryAt, j.HeldSince = status, provider, g.reason, g.attempt, g.deadline, &next, since
+	j.Message = heldMessage(g, provider)
+	j.UpdatedAt = time.Now()
+	return true
 }
 
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
@@ -83,13 +163,14 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		fail(w, "Preview this link again before downloading.")
 		return
 	}
+	// A job that waits for a sign-in or for its next try is still to be done.
 	active := 0
 	for _, j := range s.jobs {
-		if j.Status == "queued" || j.Status == "running" {
+		if j.Status == "running" || waiting(j.Status) {
 			active++
 		}
 	}
-	if active >= 10 || len(s.queue) >= cap(s.queue) {
+	if active >= 10 {
 		s.mu.Unlock()
 		respond(w, 429, map[string]string{"error": "Queue is full. Wait for a download to finish."})
 		return
@@ -103,9 +184,9 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		fail(w, "Could not save this job. Nothing was started.")
 		return
 	}
-	s.queue <- j
 	respond(w, 202, j)
 	s.mu.Unlock()
+	s.poke()
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
@@ -114,9 +195,8 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			if j.Status == "queued" || j.Status == "running" {
-				j.Status = "canceled"
-				j.Message = "Canceled. Completed files are preserved."
+			if j.Status == "running" || waiting(j.Status) {
+				j.rest("canceled", "", "Canceled. Completed files are preserved.")
 				if j.cancel != nil {
 					j.cancel()
 				}
@@ -129,15 +209,144 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	respond(w, 404, map[string]string{"error": "Download not found."})
 }
 
+// work is the one worker. It runs the oldest job that no gate holds, then the
+// next, and sleeps until a job arrives, a gate moves or a gate is due.
 func (s *Server) work() {
-	for {
+	for s.ctx.Err() == nil {
+		ran, wait := s.advance()
+		if ran {
+			continue
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-s.ctx.Done():
-			return
-		case j := <-s.queue:
-			s.runJob(j)
+		case <-s.wake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+// step runs one job if one is ready. It reports whether it did.
+func (s *Server) step() bool {
+	ran, _ := s.advance()
+	return ran
+}
+
+func (s *Server) advance() (bool, time.Duration) {
+	s.mu.Lock()
+	j, wait := s.next()
+	s.mu.Unlock()
+	if j == nil {
+		return false, wait
+	}
+	s.runJob(j)
+	return true, 0
+}
+
+// next finds the oldest waiting job that no closed gate holds. On the way it
+// marks the jobs behind a closed gate as waiting, and keeps as interrupted
+// every job that is out of automatic tries. It also says how long until a
+// gate is due, at most a minute. The caller holds s.mu.
+func (s *Server) next() (*Job, time.Duration) {
+	now := s.now()
+	wait := time.Minute
+	var ready *Job
+	changed := false
+	s.authMu.Lock()
+	for _, j := range slices.Backward(s.jobs) { // Oldest first.
+		if !waiting(j.Status) {
+			continue
+		}
+		if s.spentLocked(j, now) {
+			j.rest("interrupted", "retries_exhausted", "Tried for 24 hours without luck. Completed files are preserved. Retry when you are ready.")
+			changed = true
+			continue
+		}
+		g, name := s.holderLocked(j, now)
+		if g == nil {
+			if ready == nil {
+				ready = j
+			}
+			continue
+		}
+		if j.heldBy(g, name, now) {
+			changed = true
+		}
+		wait = min(wait, g.next.Sub(now))
+	}
+	s.authMu.Unlock()
+	if changed {
+		if e := s.saveLocked(); e != nil {
+			log.Print("Job history write failed")
 		}
 	}
+	return ready, wait
+}
+
+// holderLocked returns the closed gate a job waits behind. A sign-in gate
+// comes before a retry gate: that one needs the person.
+func (s *Server) holderLocked(j *Job, now time.Time) (*gate, string) {
+	var found *gate
+	var of string
+	for _, name := range j.providers() {
+		g := s.gates[name]
+		if !g.holds(now) {
+			continue
+		}
+		if found == nil || (g.mode == "auth" && found.mode != "auth") || (g.mode == found.mode && g.next.After(found.next)) {
+			found, of = g, name
+		}
+	}
+	return found, of
+}
+
+// spentLocked reports whether a job is out of automatic tries: 24 hours of
+// failed ones, and nothing but plain retry gates in its way. A time the
+// provider named and a missing sign-in are waited out, however long.
+func (s *Server) spentLocked(j *Job, now time.Time) bool {
+	if j.HeldSince == nil || now.Sub(*j.HeldSince) <= retryWindow {
+		return false
+	}
+	gated := false
+	for _, name := range j.providers() {
+		g := s.gates[name]
+		if g == nil {
+			continue
+		}
+		if g.mode != "retry" || g.deadline {
+			return false
+		}
+		gated = true
+	}
+	return gated
+}
+
+// hold makes a job wait if one of its gates is closed. It reports whether the
+// job waits now.
+func (s *Server) hold(j *Job) bool {
+	return s.holdAfter(j, func(time.Time) {})
+}
+
+// holdAfter moves gates and marks the job as waiting behind them in one step,
+// so nothing can open the gate in between and leave the job stranded.
+func (s *Server) holdAfter(j *Job, move func(now time.Time)) bool {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	move(now)
+	g, name := s.holderLocked(j, now)
+	if g == nil {
+		return false
+	}
+	if j.Status != "canceled" && j.heldBy(g, name, now) {
+		if e := s.saveLocked(); e != nil {
+			log.Print("Job history write failed")
+		}
+	}
+	return true
 }
 
 type tailBuffer struct {
@@ -170,58 +379,72 @@ func (s *Server) runJob(j *Job) {
 	_ = s.saveLocked()
 	s.mu.Unlock()
 	defer cancel()
+	// Only folder access "blocks" a job: nothing but the person can lift it.
 	if _, e := s.library(); e != nil {
-		s.update(j, "blocked", "Your Mac cannot open the iCloud music folder. Finish macOS file access approval, then retry.")
+		s.end(j, "blocked", "", "Your Mac cannot open the iCloud music folder. Finish macOS file access approval, then retry.")
 		return
 	}
-	s.update(j, "running", "Checking account and FLAC access")
-	a := s.checkAuth(ctx, true)
-	if ctx.Err() != nil {
-		return
-	}
-	if !authenticated(a, "deezer") || (j.Preview.Source.Service == "spotify" && !authenticated(a, "spotify")) {
-		s.update(j, "blocked", "Connection needs attention. Check Connections, then retry.")
-		return
-	}
-	if d, ok := a["deezer"].(map[string]any); !ok || d["lossless"] != true {
-		s.update(j, "blocked", "This Deezer session does not confirm FLAC access.")
+	names := j.providers()
+	if !s.signedIn(ctx, j, names, checkJob) {
 		return
 	}
 	stage := filepath.Join(s.cfg.StateDir, "downloads", j.ID)
 	if os.MkdirAll(stage, 0700) != nil {
-		s.update(j, "failed", "Could not create a download folder.")
+		s.end(j, "failed", "", "Could not create a download folder.")
 		return
 	}
 	s.update(j, "running", "Downloading FLAC on your Mac")
-	args := []string{"-i", filepath.Join(s.cfg.Repo, "gofi"), "download", j.Preview.Source.URL, "-q", "9", "-c", "2", "-o", stage, "--symlink-existing", "--symlink-search-dir", s.cfg.CloudRoot}
-	cmd := exec.CommandContext(ctx, "/usr/bin/caffeinate", args...)
-	cmd.Dir = s.cfg.Repo
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "DEEZER_ARL=") {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 3 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	var output tailBuffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
-	runErr := cmd.Run()
+	got := s.fetch(ctx, j, stage)
 	if ctx.Err() != nil {
-		s.mu.Lock()
-		canceled := j.Status == "canceled"
-		s.mu.Unlock()
-		if !canceled {
-			s.update(j, "interrupted", "Download interrupted. Completed files are preserved.")
-		}
+		s.cut(j)
 		return
 	}
+	if got.code == failure.ExitAuthRequired {
+		if blamed := got.blamed(names); s.mayRecover(blamed) {
+			// The check said "signed in" and gofi says otherwise. gofi is the
+			// judge: one recovery, then one more run.
+			if !s.signedIn(ctx, j, blamed, checkRecover) {
+				return
+			}
+			s.update(j, "running", "Downloading FLAC on your Mac")
+			got = s.fetch(ctx, j, stage)
+			if ctx.Err() != nil {
+				s.cut(j)
+				return
+			}
+		}
+		if got.code == failure.ExitAuthRequired {
+			blamed := got.blamed(names)
+			s.holdAfter(j, func(now time.Time) { s.latchLocked(blamed, now) })
+			return
+		}
+	}
+	if reason, passes := map[int]string{failure.ExitNetwork: "network", failure.ExitRateLimited: "rate_limited", failure.ExitProvider: "provider_error"}[got.code]; passes {
+		blamed, until := got.blamed(names), got.deadline()
+		s.holdAfter(j, func(now time.Time) { s.backoffLocked(blamed, reason, until, now) })
+		return
+	}
+	switch got.code {
+	case failure.ExitCapability:
+		s.open(names)
+		s.end(j, "failed", "account_cannot_stream", "This Deezer account does not allow FLAC downloads.")
+		return
+	case failure.ExitConfiguration:
+		s.end(j, "failed", "configuration", "GoFi on your Mac is not set up for this download. Check its setup, then retry.")
+		return
+	case failure.ExitInterrupted:
+		if got.reason() == "disk_full" {
+			s.end(j, "interrupted", "disk_full", "Your Mac is out of disk space. Free some space, then retry. Completed files are preserved.")
+			return
+		}
+		s.end(j, "interrupted", got.reason(), "Download interrupted. Completed files are preserved.")
+		return
+	case failure.ExitSignal:
+		s.end(j, "interrupted", "stopped", "Download stopped. Completed files are preserved.")
+		return
+	}
+	// gofi got a real answer from its providers: they can be used again.
+	s.open(names)
 	s.update(j, "running", "Verifying FLAC and saving to iCloud")
 	var files []File
 	var verificationError bool
@@ -294,7 +517,7 @@ func (s *Server) runJob(j *Job) {
 	j.Files = files
 	j.Matched = matched
 	s.mu.Unlock()
-	text := strings.ToLower(output.text())
+	text := strings.ToLower(got.text)
 	msg := "Saved to iCloud. FLAC integrity and track identities verified."
 	status := "complete"
 	switch {
@@ -304,19 +527,148 @@ func (s *Server) runJob(j *Job) {
 	case strings.Contains(text, "wronglicense"):
 		status = "needs_review"
 		msg = "Deezer denied the requested format. Check account capabilities."
-	case runErr != nil || verificationError || matched != len(j.Preview.Tracks):
+	case got.code != failure.ExitOK || verificationError || matched != len(j.Preview.Tracks):
 		status = "needs_review"
 		msg = fmt.Sprintf("Verified %d of %d tracks. Completed files are preserved; review before retrying.", matched, len(j.Preview.Tracks))
 	}
-	s.mu.Lock()
-	wasCanceled := j.Status == "canceled"
-	s.mu.Unlock()
-	if !wasCanceled {
-		s.update(j, status, msg)
-	}
+	s.end(j, status, "", msg)
 	s.libraryMu.Lock()
 	s.libraryAt = time.Time{}
 	s.libraryMu.Unlock()
+}
+
+// signedIn checks the accounts a job needs. It reports whether the download
+// may start; if not, it has put the job where it belongs: waiting behind a
+// gate, or failed when waiting cannot help.
+func (s *Server) signedIn(ctx context.Context, j *Job, names []string, mode int) bool {
+	s.update(j, "running", "Checking account and FLAC access")
+	a := s.checkAuth(ctx, names, mode)
+	if ctx.Err() != nil {
+		s.cut(j)
+		return false
+	}
+	for _, name := range names {
+		entry, _ := a[name].(map[string]any)
+		switch status := statusOf(a, name); {
+		case status == "configuration_error":
+			s.end(j, "failed", "configuration", "GoFi on your Mac is not set up for this download. Check its setup, then retry.")
+			return false
+		case status == "capability_required":
+			s.end(j, "failed", "account_cannot_stream", "This "+providerNames[name]+" account does not allow this download.")
+			return false
+		case status == "authenticated" && name == "deezer" && entry["lossless"] != true:
+			s.end(j, "failed", "account_cannot_stream", "This Deezer session does not confirm FLAC access.")
+			return false
+		}
+	}
+	return !s.hold(j)
+}
+
+// cut ends a run that was stopped: by the person, who canceled the job, or
+// together with the service.
+func (s *Server) cut(j *Job) {
+	s.end(j, "interrupted", "interrupted", "Download interrupted. Completed files are preserved.")
+}
+
+// fetched is how one run of gofi ended.
+type fetched struct {
+	code   int         // gofi's exit code; a build without typed codes gives 0 or 1
+	result *gofiResult // what gofi wrote with --result-json, if it did
+	text   string      // the end of what gofi printed
+}
+
+// gofiResult is the part of gofi's result file (schema 1) the service acts on.
+type gofiResult struct {
+	Schema       int        `json:"schema"`
+	ExitCode     int        `json:"exit_code"`
+	Reason       string     `json:"reason"`
+	Provider     string     `json:"provider"`
+	RetryAfterAt *time.Time `json:"retry_after_at"`
+}
+
+// blamed names the providers a failure is about: the one gofi named, or all
+// the job uses when gofi named none.
+func (f fetched) blamed(names []string) []string {
+	if f.result != nil && slices.Contains(names, f.result.Provider) {
+		return []string{f.result.Provider}
+	}
+	return names
+}
+
+// deadline is the time the provider asked us to wait until, if it named one.
+func (f fetched) deadline() time.Time {
+	if f.result == nil || f.result.RetryAfterAt == nil {
+		return time.Time{}
+	}
+	return *f.result.RetryAfterAt
+}
+
+// reason is gofi's own word for why it stopped, when it is a plain word.
+func (f fetched) reason() string {
+	if f.result != nil && regexp.MustCompile(`^[a-z_]{1,40}$`).MatchString(f.result.Reason) {
+		return f.result.Reason
+	}
+	return "interrupted"
+}
+
+// runGofi downloads one job into its stage folder and reports how gofi ended.
+func (s *Server) runGofi(ctx context.Context, j *Job, stage string) fetched {
+	gofi := filepath.Join(s.cfg.Repo, "gofi")
+	var env []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "DEEZER_ARL=") {
+			env = append(env, entry)
+		}
+	}
+	args := []string{gofi, "download", j.Preview.Source.URL, "-q", "9", "-c", "2", "-o", stage, "--symlink-existing", "--symlink-search-dir", s.cfg.CloudRoot}
+	// A build that writes a result file also gives typed exit codes. A file
+	// left by an earlier run is not this run's answer.
+	report := stage + ".result.json"
+	_ = os.Remove(report)
+	hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+	help := exec.CommandContext(hctx, gofi, "download", "--help")
+	help.Dir, help.Env = s.cfg.Repo, env
+	usage, _ := help.CombinedOutput()
+	hcancel()
+	typed := strings.Contains(string(usage), "--result-json")
+	if typed {
+		args = append(args, "--result-json", report)
+	}
+	// Keep the Mac awake while gofi runs, where the system has the tool for it.
+	const awake = "/usr/bin/caffeinate"
+	if _, e := os.Stat(awake); e == nil {
+		args = append([]string{awake, "-i"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir, cmd.Env = s.cfg.Repo, env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	var output tailBuffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	e := cmd.Run()
+	got := fetched{text: output.text()}
+	if e != nil {
+		got.code = failure.ExitFailure
+	}
+	if !typed {
+		return got
+	}
+	var exit *exec.ExitError
+	if errors.As(e, &exit) && exit.ExitCode() > 0 {
+		got.code = exit.ExitCode()
+	}
+	var result gofiResult
+	if b, e := os.ReadFile(report); e == nil && json.Unmarshal(b, &result) == nil && result.Schema == 1 && result.ExitCode == got.code {
+		got.result = &result
+	}
+	return got
 }
 
 func normalized(s string) string {

@@ -155,17 +155,20 @@ $('librarySearch').addEventListener('input', () => { state.limit = 50; clearTime
 $('loadMore').addEventListener('click', () => { state.limit += 50; loadLibrary(); });
 $('refreshLibrary').addEventListener('click', loadLibrary);
 
-const jobNames = { queued: 'Queued', running: 'Working', complete: 'Saved', needs_review: 'Review needed', failed: 'Failed', blocked: 'Check connection', canceled: 'Canceled', interrupted: 'Interrupted' };
+const jobNames = { queued: 'Queued', running: 'Working', needs_auth: 'Sign-in needed', retry_wait: 'Waiting to retry', complete: 'Saved', needs_review: 'Review needed', failed: 'Failed', blocked: 'Folder access needed', canceled: 'Canceled', interrupted: 'Interrupted' };
+// Still to be done: the job runs, waits its turn, or waits for a sign-in or for its next try. Your Mac continues it by itself.
+const unfinished = job => ['queued', 'running', 'needs_auth', 'retry_wait'].includes(job.status);
 function renderJobs(jobs) {
   const focused = document.activeElement?.closest('[data-job-action]');
   const focusKey = focused ? [focused.dataset.jobAction, focused.dataset.id] : null;
-  $('queueDot').hidden = !jobs.some(j => ['queued', 'running'].includes(j.status));
+  $('queueDot').hidden = !jobs.some(unfinished);
   if (!jobs.length) { $('jobs').innerHTML = `<div class="empty-state">${icon}<h2>Nothing in the queue</h2><p>Add a link to get started. Your download history will be kept here.</p></div>`; return; }
   $('jobs').innerHTML = jobs.map(job => {
-    const active = ['queued', 'running'].includes(job.status);
-    const warning = !active && job.status !== 'complete';
+    const active = unfinished(job);
+    const warning = job.status === 'needs_auth' || (!active && job.status !== 'complete');
     const date = new Date(job.created_at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    return `<article class="job"><div class="job-top"><img class="cover" src="${e(job.preview.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(job.preview.title)}</h2><p class="job-date">${e(job.preview.artist)} · ${e(date)}</p></div><span class="job-status ${warning ? 'warning' : ''}">${e(jobNames[job.status] || job.status)}</span></div><p class="job-message">${e(job.message)}</p><div class="job-footer"><small>${job.matched} / ${job.total} verified · FLAC</small>${active ? `<button class="secondary" data-job-action="cancel" data-id="${e(job.id)}">Cancel</button>` : warning ? `<button class="secondary" data-job-action="retry" data-id="${e(job.id)}">Retry</button>` : ''}</div>${job.files?.length ? `<details class="job-files"><summary>Saved files (${job.files.length})</summary>${job.files.map(file => `<a href="${fileLink(file)}" download>${e(file.name)} ↓</a>`).join('')}</details>` : ''}</article>`;
+    const note = job.status === 'retry_wait' && job.retry_at ? `${job.message} Next try ${new Date(job.retry_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` : job.message;
+    return `<article class="job"><div class="job-top"><img class="cover" src="${e(job.preview.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(job.preview.title)}</h2><p class="job-date">${e(job.preview.artist)} · ${e(date)}</p></div><span class="job-status ${warning ? 'warning' : ''}">${e(jobNames[job.status] || job.status)}</span></div><p class="job-message">${e(note)}</p><div class="job-footer"><small>${job.matched} / ${job.total} verified · FLAC</small>${active ? `<button class="secondary" data-job-action="cancel" data-id="${e(job.id)}">Cancel</button>` : warning ? `<button class="secondary" data-job-action="retry" data-id="${e(job.id)}">Retry</button>` : ''}</div>${job.files?.length ? `<details class="job-files"><summary>Saved files (${job.files.length})</summary>${job.files.map(file => `<a href="${fileLink(file)}" download>${e(file.name)} ↓</a>`).join('')}</details>` : ''}</article>`;
   }).join('');
   if (focusKey) [...document.querySelectorAll('[data-job-action]')].find(node => node.dataset.jobAction === focusKey[0] && node.dataset.id === focusKey[1])?.focus();
 }
