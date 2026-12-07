@@ -52,7 +52,7 @@ chat-logs/
 transcripts/
 .claude/plans/
 .claude/projects/
-.claude/settings.local.json
+**/.claude/settings.local.json
 .codex/sessions/
 
 # Plugin release archives
@@ -61,3 +61,19 @@ plugins/*/artifacts/
 # Python bytecode from the helper scripts
 __pycache__/
 *.pyc
+
+# Local tools, editors and logs
+bin/
+logs
+*.log
+node_modules/
+.idea
+.vscode
+*.sw?
+.cursor/
+.taskmasterconfig
+tasks/
+tasks.json
+.roo/
+.roomodes
+.windsurfrules

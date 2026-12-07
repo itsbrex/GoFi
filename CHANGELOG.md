@@ -1,5 +1,56 @@
 # Changelog
 
+All notable changes to GoFi are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project aims for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until a `v0.1.0` tag is cut, everything lives under [Unreleased].
+
+## [Unreleased]
+
+### Added
+
+- **AGENTS.md** as the canonical agent guide; `CLAUDE.md` reduced to a `@AGENTS.md` shim so Claude Code's auto-discovery still works while making the doc agent-agnostic (Codex, Cursor, etc.).
+- **Spotify integration** — OAuth2 flow, URL parsing for tracks/albums/playlists, and Spotify→Deezer content matching so Spotify URLs download via the Deezer pipeline. Tokens stored at `~/.config/gofi/spotify_token.json`.
+- **Automatic Deezer ARL authentication** — extracts the ARL token from local browser cookies (Chrome, Firefox, Edge, Arc, Comet). No more manual `DEEZER_ARL` environment variable.
+- **Concurrent downloads** for albums and playlists, configurable 1–10 threads via `-c` / `GOFI_CONCURRENCY` (default 5). Thread-safe Deezer API client with mutex-guarded initialization.
+- **mpb v8 progress bars** — multi-progress bar display where each concurrent download gets its own fixed line (no overlapping output), with percentage / size / speed / ETA. Bars are created dynamically as downloads start.
+- **Beautiful CLI** built on Cobra: colored output via `fatih/color`, automatic URL detection (Spotify vs. Deezer), and improved error messages.
+- **Configuration via environment variables**: `GOFI_OUTPUT_DIR`, `GOFI_QUALITY`, `GOFI_CONCURRENCY`, `GOFI_LOG_LEVEL`. Precedence: CLI flags > env vars > defaults.
+- **One-line installers** at `scripts/install.sh` (macOS/Linux) and `scripts/install.ps1` (Windows) with OS/arch detection and PATH management.
+- **GitHub Actions release workflow** that builds macOS (Intel + Apple Silicon), Linux (amd64 + arm64), and Windows (amd64) binaries on version tags, with `-X cmd.version` injection from `git describe`.
+- **`auth deezer` and `auth spotify` subcommands** for explicit authentication flows.
+- **Symlink-existing-tracks support** — recursive duplicate lookup across configured output roots, creating a symlink instead of re-downloading. Controlled by `GOFI_SYMLINK_EXISTING_TRACKS` and `GOFI_SYMLINK_SEARCH_DIRS`.
+- **Per-content-type output directories** via `GOFI_TRACK_OUTPUT_DIR`, `GOFI_ALBUM_OUTPUT_DIR`, and `GOFI_PLAYLIST_OUTPUT_DIR`.
+- **Noninteractive Spotify auth check** via `gofi auth spotify --check`. Normal auth now reuses or refreshes valid credentials and opens a browser only when recovery fails.
+- **Forced provider reauthentication** via `gofi auth spotify --force` and `gofi auth deezer --force`. Spotify bypasses stored OAuth state; Deezer requires browser-cookie extraction and disables cached ARL fallback.
+
+### Changed
+
+- **Skip-existing logic in `download/download.go`** now uses `os.Lstat` and returns immediately when a target file exists (regular file, symlink, or macOS alias). Previous behavior renamed ID-based files to the new naming scheme and updated timestamps; that churn is gone — existing files are left untouched.
+- **Test suite** is offline by default. Tests that contact a provider run only with `GOFI_LIVE_TESTS=1`, and read a Deezer session from `DEEZER_ARL` only. `make test-offline` fails if any test tries to reach another host.
+- **Project documentation** consolidated into `AGENTS.md` (previously in `CLAUDE.md`). Covers build/install commands, code architecture, data flow, configuration, and conventions.
+- **Spotify OAuth callback** now uses `http://127.0.0.1:8888/callback`, binds only the IPv4 loopback interface, and starts the listener before opening the authorization URL.
+- **Spotify credential loading** preserves caller environment and discovers repo-root `.env` through the resolved binary path. Mutable OAuth tokens remain separate from static client credentials.
+- **Spotify token writes** are atomic, private (`0600`), and refreshed tokens are persisted automatically.
+- **Deezer authentication** now requires live authenticated-user and download-license proof before persisting an ARL. Browser discovery skips stale/anonymous cookies across default/named Chromium and all Firefox profiles, uses unique private temporary database copies, never prints token previews, and fails when `.env` persistence fails.
+
+### Fixed
+
+- **Tracks Deezer only has as MP3** no longer fail with `lookup e-cdns-proxy-N.dzcdn.net: no such host`. An empty `get_url` media list is now a typed `FormatUnavailable` error, the dead legacy CDN is skipped for it, and `download.DownloadTrack` steps down FLAC → MP3 320 → MP3 128 (also on `WrongLicense`), logging a warning and saving with the extension of the quality that actually resolved. When the legacy CDN fallback does fail, the media-API error is reported instead of the DNS noise.
+- **Interrupted audio downloads** now retry the full stream up to three times after connection resets, short reads, timeouts, or transient HTTP errors. Each retry discards partial bytes; cancellation, permanent HTTP errors, and disk failures stop immediately, and failed downloads remove incomplete files.
+- **`download/download.go` timestamp side effects** — the old skip-existing path called `os.Chtimes` on every cache hit, modifying access/modification times even when no work was done. Now a hit returns the path with no side effects.
+- **Race condition** in the Deezer API client during parallel downloads, via mutex-guarded session initialization.
+- **Deezer ARL token extraction** — strips a leading `W` character that some browsers prefix to the cookie value.
+- **Spotify download diagnostics** now return actionable Cobra errors instead of suppressing failures with nested fatal exits.
+- **Existing-track lookup** skips broken symlink candidates and continues recursive search for a valid file.
+
+### Notes
+
+- `make install-dev` creates a symlink from `$PREFIX/bin/gofi` (default `/usr/local/bin/gofi`) to the repo binary. Use `make install` for an independent copied binary.
+
+---
+
+## Upstream release history (d-fi/GoFi)
+
+Releases inherited from the upstream project.
+
 ## 2.3.5 - 2026-09-01
 
 This release fixes album metadata decoding for releases without contributor information and updates dependencies and tooling.
@@ -139,3 +190,5 @@ This release focuses on the web UI, Spotify conversion reliability, cover artwor
   - `d-fi-linux-arm64.zip`
   - `d-fi-macos-arm64.zip`
   - `d-fi-win-arm64.zip`
+
+[Unreleased]: https://github.com/itsbrex/GoFi/commits/main

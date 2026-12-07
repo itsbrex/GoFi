@@ -1,0 +1,129 @@
+package cmd
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/d-fi/GoFi/internal/auth"
+	"github.com/d-fi/GoFi/internal/ui"
+	"github.com/spf13/cobra"
+)
+
+var deezerAuthForce bool
+
+func resolveDeezerARL(
+	force bool,
+	existingARL string,
+	validate func(string) error,
+	fromBrowser func() (string, string, error),
+) (string, string, bool, error) {
+	if !force && existingARL != "" {
+		if err := validate(existingARL); err == nil {
+			return existingARL, "configured .env", true, nil
+		}
+	}
+
+	browserARL, source, err := fromBrowser()
+	if err != nil {
+		if !force && existingARL != "" {
+			return "", "", false, fmt.Errorf("configured Deezer ARL is invalid and browser refresh failed: %w", err)
+		}
+		return "", "", false, err
+	}
+	return browserARL, source, false, nil
+}
+
+func persistDeezerARL(
+	arl string,
+	save func(string) error,
+	setEnvironment func(string, string) error,
+) error {
+	if err := save(arl); err != nil {
+		return fmt.Errorf("save Deezer ARL: %w", err)
+	}
+	if err := setEnvironment("DEEZER_ARL", arl); err != nil {
+		return fmt.Errorf("set Deezer ARL environment: %w", err)
+	}
+	return nil
+}
+
+var authDeezerCmd = &cobra.Command{
+	Use:   "deezer",
+	Short: "Authenticate with Deezer using browser cookies",
+	Long: `Authenticate with Deezer by reading the ARL cookie from your browser.
+This command will automatically check Chrome, Firefox, Edge, Arc, and Comet
+for the Deezer ARL cookie and save it to your environment.`,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		dm := ui.NewDisplayManager()
+
+		dm.PrintHeader("Deezer Authentication")
+
+		dm.PrintInfo("Searching for Deezer ARL cookie in your browsers...")
+		if deezerAuthForce {
+			dm.PrintInfo("Forced reauthentication enabled; cached ARL fallback is disabled.")
+		}
+
+		existingARL := os.Getenv("DEEZER_ARL")
+		arl, source, usedExisting, err := resolveDeezerARL(
+			deezerAuthForce,
+			existingARL,
+			func(candidate string) error {
+				return auth.ValidateARLSession(cmd.Context(), candidate)
+			},
+			func() (string, string, error) {
+				candidate, browser, browserErr := auth.GetValidARLFromAnyBrowser(cmd.Context())
+				return candidate, string(browser), browserErr
+			},
+		)
+		if err != nil {
+			dm.PrintError("Failed to find an authenticated Deezer ARL cookie: %v", err)
+			fmt.Println()
+			dm.PrintInfo("Please make sure you are logged into Deezer in one of the following browsers:")
+			dm.PrintInfo("  • Chrome")
+			dm.PrintInfo("  • Firefox")
+			dm.PrintInfo("  • Edge")
+			dm.PrintInfo("  • Arc")
+			dm.PrintInfo("  • Comet")
+			fmt.Println()
+			dm.PrintInfo("Alternatively, set DEEZER_ARL manually and run without --force.")
+			return fmt.Errorf("deezer browser authentication failed: %w", err)
+		}
+
+		if usedExisting {
+			fmt.Println()
+			dm.PrintSuccess("Configured ARL is authenticated with Deezer")
+		} else {
+			if existingARL != "" {
+				dm.PrintSuccess("Found authenticated ARL in %s (replacing invalid configured token)", source)
+			} else {
+				dm.PrintSuccess("Found authenticated ARL in %s", source)
+			}
+		}
+
+		// Clean the ARL token before using it
+		var cleanARL strings.Builder
+		for _, r := range arl {
+			if r >= 32 && r <= 126 {
+				cleanARL.WriteString(string(r))
+			}
+		}
+
+		if err := persistDeezerARL(cleanARL.String(), auth.SaveARLToEnv, os.Setenv); err != nil {
+			dm.PrintError("Failed to persist authenticated ARL: %v", err)
+			return err
+		}
+		dm.PrintSuccess("ARL token saved to .env file")
+
+		fmt.Println()
+		dm.PrintSuccess("Successfully authenticated with Deezer!")
+		dm.PrintInfo("You can now download music from Deezer.")
+
+		return nil
+	},
+}
+
+func init() {
+	authDeezerCmd.Flags().BoolVar(&deezerAuthForce, "force", false, "Require a Deezer ARL from browser cookies and disable cached fallback")
+	authCmd.AddCommand(authDeezerCmd)
+}
