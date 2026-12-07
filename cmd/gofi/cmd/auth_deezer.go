@@ -60,6 +60,33 @@ func persistDeezerARL(
 	return nil
 }
 
+// shellSessionNotice returns what to tell the person when the session that
+// was just saved will not be used. That is so when the environment this
+// command was started from sets DEEZER_ARL itself (source, the file it was
+// read from, is empty) to another session: what the environment sets wins
+// over every file. It returns "" when the saved session is the one in use.
+func shellSessionNotice(existing, source, saved string) string {
+	inShell := strings.TrimSpace(printable(existing))
+	if inShell == "" || source != "" || inShell == strings.TrimSpace(saved) {
+		return ""
+	}
+	return "DEEZER_ARL is also set in the environment this command was started from, with another session. " +
+		"It wins over the saved file: the next run uses it, not the session saved now. " +
+		"Remove it there (unset DEEZER_ARL, and the line that sets it in your shell setup), then run this command again."
+}
+
+// printable returns text without control characters and without anything
+// outside plain ASCII. A session is made of such characters only.
+func printable(text string) string {
+	var clean strings.Builder
+	for _, r := range text {
+		if r >= 32 && r <= 126 {
+			clean.WriteRune(r)
+		}
+	}
+	return clean.String()
+}
+
 var authDeezerCmd = &cobra.Command{
 	Use:   "deezer",
 	Short: "Authenticate with Deezer using browser cookies",
@@ -127,22 +154,21 @@ for the Deezer ARL cookie and save it to your environment.`,
 		}
 
 		// Clean the ARL token before using it
-		var cleanARL strings.Builder
-		for _, r := range arl {
-			if r >= 32 && r <= 126 {
-				cleanARL.WriteString(string(r))
-			}
-		}
+		cleanARL := printable(arl)
 
 		// Save to the file the session came from, not blindly to ./.env: running
 		// this command from another folder must still update the file in use.
 		target := resolveEnvTarget(deezerEnvFile, os.Getenv("GOFI_ENV_FILE"), envSources["DEEZER_ARL"], envFileCandidates())
 		save := func(arl string) error { return auth.SaveARLToFile(target, arl) }
-		if err := persistDeezerARL(cleanARL.String(), save, os.Setenv); err != nil {
+		if err := persistDeezerARL(cleanARL, save, os.Setenv); err != nil {
 			dm.PrintError("Failed to persist authenticated ARL to %s: %v", target, err)
 			return err
 		}
 		dm.PrintSuccess("ARL token saved to %s", target)
+		if notice := shellSessionNotice(existingARL, envSources["DEEZER_ARL"], cleanARL); notice != "" {
+			fmt.Println()
+			dm.PrintWarning("%s", notice)
+		}
 
 		fmt.Println()
 		dm.PrintSuccess("Successfully authenticated with Deezer!")
