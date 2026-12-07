@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/d-fi/GoFi/api"
+	"github.com/d-fi/GoFi/internal/livetest"
 	"github.com/d-fi/GoFi/request"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,7 +20,7 @@ const (
 var hasDeezerARL bool
 
 func TestMain(m *testing.M) {
-	arl := os.Getenv("DEEZER_ARL")
+	arl := livetest.DeezerARL()
 	if arl == "" {
 		os.Exit(m.Run())
 	}
@@ -36,7 +37,7 @@ func TestMain(m *testing.M) {
 func requireDeezerARL(t *testing.T) {
 	t.Helper()
 	if !hasDeezerARL {
-		t.Skip("DEEZER_ARL is required")
+		t.Skip("live Deezer test; set GOFI_LIVE_TESTS=1 and DEEZER_ARL to run it")
 	}
 }
 

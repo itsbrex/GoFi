@@ -53,7 +53,11 @@ test:
 	$(GOCLEAN) -testcache
 	$(GOTEST) -v ./...
 
+# Run the suite and fail if any test tries to reach another host.
+test-offline:
+	python3 scripts/offline_guard.py -- $(GOTEST) -race -count=1 ./...
+
 lint:
 	golangci-lint run ./...
 
-.PHONY: build pkg verify-pkg clean-pkg clean test lint
+.PHONY: build pkg verify-pkg clean-pkg clean test test-offline lint

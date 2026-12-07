@@ -8,14 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/d-fi/GoFi/internal/livetest"
 	"github.com/d-fi/GoFi/request"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestMain(m *testing.M) {
-	arl := os.Getenv("DEEZER_ARL")
-	if arl != "" {
+	if arl := livetest.DeezerARL(); arl != "" {
 		if _, err := request.InitDeezerAPI(arl); err != nil {
 			panic("Failed to initialize Deezer API: " + err.Error())
 		}
@@ -157,9 +157,7 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestISRCToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	track, err := ISRCToDeezer("Harder, Better, Faster, Stronger", "GBDUW0000059")
 	require.NoError(t, err)
@@ -168,9 +166,7 @@ func TestISRCToDeezer(t *testing.T) {
 }
 
 func TestUPCToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	album, tracks, err := UPCToDeezer("Discovery", "724384960650")
 	require.NoError(t, err)
@@ -179,9 +175,7 @@ func TestUPCToDeezer(t *testing.T) {
 }
 
 func TestParseInfoDeezerTrack(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	result, err := ParseInfo("https://www.deezer.com/en/track/3135556")
 	require.NoError(t, err)
@@ -191,9 +185,7 @@ func TestParseInfoDeezerTrack(t *testing.T) {
 }
 
 func TestYouTubeTrackToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	track, err := YouTubeTrackToDeezer("qFLhGq0060w")
 	require.NoError(t, err)
@@ -203,9 +195,7 @@ func TestYouTubeTrackToDeezer(t *testing.T) {
 }
 
 func TestTidalTrackToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	track, err := TidalTrackToDeezer("56681096")
 	require.NoError(t, err)
@@ -214,9 +204,7 @@ func TestTidalTrackToDeezer(t *testing.T) {
 }
 
 func TestTidalAlbumToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	album, tracks, err := TidalAlbumToDeezer("56681092")
 	require.NoError(t, err)
@@ -225,9 +213,7 @@ func TestTidalAlbumToDeezer(t *testing.T) {
 }
 
 func TestSpotifyTrackToDeezer(t *testing.T) {
-	if os.Getenv("DEEZER_ARL") == "" {
-		t.Skip("DEEZER_ARL is required for Deezer integration tests")
-	}
+	livetest.RequireDeezer(t)
 
 	track, err := SpotifyTrackToDeezer("7FIWs0pqAYbP91WWM0vlTQ")
 	if err != nil && strings.Contains(err.Error(), "spotify API rate limited") {
