@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#080a0c">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://i.scdn.co https://cdn-images.dzcdn.net https://e-cdns-images.dzcdn.net; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>GoFi — Your music, beautifully kept</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar"><a class="brand" href="#download" aria-label="GoFi home"><img src="/icon.svg" width="36" height="36" alt=""><span>GoFi<span class="brand-dot">.</span></span></a><div class="header-right"><span class="host-status" id="hostStatus"><i></i>Connecting to Mac</span><button class="icon-button" id="connectionsButton" aria-label="Open account connections" title="Connections"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg></button></div></header>
+  <main id="main" tabindex="-1">
+    <div id="connectionBanner" class="banner" hidden role="status"></div>
+    <section id="downloadPanel" role="tabpanel" aria-labelledby="downloadTab">
+      <div class="intro"><div><p class="eyebrow">YOUR PRIVATE MUSIC SPACE</p><h1>Great music.<br><span>Yours to keep.</span></h1><p class="lede">Drop a link. Bring it home in lossless.</p></div><div class="record" aria-hidden="true"><div class="record-label"><span>g</span><i></i></div></div></div>
+      <form id="linkForm" class="link-card">
+        <div class="card-top"><label for="sourceURL">Add music</label><span class="quality"><i></i>FLAC · Lossless</span></div>
+        <div class="link-input"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 4-4m-6 8-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0m2-1 2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" transform="translate(1 0)"/></svg><input id="sourceURL" name="url" type="url" placeholder="Paste a music link" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" required aria-describedby="sourceHelp"><button type="button" class="paste" id="pasteButton">Paste</button></div>
+        <div class="form-bottom"><p id="sourceHelp">Tracks, albums &amp; playlists</p><button class="primary" id="previewButton" type="submit">Preview <span aria-hidden="true">↗</span></button></div>
+        <p id="formMessage" class="message" role="status" hidden></p>
+      </form>
+      <section id="preview" class="preview" hidden aria-labelledby="previewTitle">
+        <div class="preview-summary"><img id="previewArt" class="cover preview-cover" src="/icon.svg" alt="" referrerpolicy="no-referrer"><div class="preview-text"><p class="eyebrow" id="previewKind"></p><h2 id="previewTitle"></h2><p id="previewArtist"></p><p id="previewMeta" class="muted"></p></div><button id="downloadButton" class="primary" type="button">Save to iCloud <span aria-hidden="true">↓</span></button></div>
+        <details id="previewTrackList"><summary>View tracks</summary><ol id="previewTracks" class="track-preview"></ol></details>
+      </section>
+      <div class="connections-strip"><button id="deezerChip" class="connection-chip" type="button"><span class="service-icon deezer" aria-hidden="true">▥</span><span>Deezer<small id="deezerState">Checking session</small></span><i></i></button><button id="spotifyChip" class="connection-chip" type="button"><span class="service-icon spotify" aria-hidden="true">≋</span><span>Spotify<small id="spotifyState">Checking session</small></span><i></i></button><div class="destination"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18a4 4 0 0 1-1-8 7 7 0 0 1 13-2 5 5 0 0 1 0 10H6Z"/></svg><span>iCloud destination<small>Your existing music folder</small></span></div></div>
+      <section class="recent-section" aria-labelledby="recentHeading"><div class="section-heading"><h2 id="recentHeading">Recently saved</h2><button class="text-button" id="viewLibrary">View library <span aria-hidden="true">→</span></button></div><div id="recentFiles" class="recent-files"><div class="empty-inline">Your saved music will appear here.</div></div></section>
+      <p class="quiet-note"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>Private by design. Account sessions stay on your Mac.</p>
+    </section>
+    <section id="libraryPanel" role="tabpanel" aria-labelledby="libraryTab" hidden>
+      <div class="page-heading"><div><p class="eyebrow">ICLOUD DRIVE</p><h1>Your collection.</h1><p class="lede" id="libraryCount">Music saved in FLAC.</p></div><button class="secondary" id="refreshLibrary">Refresh</button></div>
+      <label class="search-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="librarySearch" type="search" placeholder="Find a track or artist" aria-label="Search saved music" autocomplete="off"></label>
+      <div id="libraryFiles" class="library-list"></div><button id="loadMore" class="secondary load-more" hidden>Show more</button>
+      <p class="muted footnote">Save a copy to this device with the download arrow. iCloud files remain private.</p>
+    </section>
+    <section id="activityPanel" role="tabpanel" aria-labelledby="activityTab" hidden>
+      <div class="page-heading"><div><p class="eyebrow">ON YOUR MAC</p><h1>In the making.</h1><p class="lede">Downloads, progress, and the details.</p></div><button class="secondary" id="refreshJobs">Refresh</button></div><div id="jobs" class="jobs"></div>
+    </section>
+  </main>
+  <nav class="tabbar" role="tablist" aria-label="GoFi navigation"><button id="downloadTab" role="tab" aria-selected="true" aria-controls="downloadPanel" data-tab="download"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg><span>Add music</span></button><button id="libraryTab" role="tab" aria-selected="false" aria-controls="libraryPanel" data-tab="library" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M9 4v16m5-15 5 14"/></svg><span>Library</span></button><button id="activityTab" role="tab" aria-selected="false" aria-controls="activityPanel" data-tab="activity" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span><i id="queueDot" hidden></i></button></nav>
+  <dialog id="connections" class="sheet" aria-labelledby="connectionsTitle"><div class="sheet-handle" aria-hidden="true"></div><div class="sheet-head"><div><p class="eyebrow">STAY CONNECTED</p><h2 id="connectionsTitle">Your accounts.</h2></div><form method="dialog"><button class="close-button" aria-label="Close connections">✕</button></form></div><div class="sheet-body">
+    <div class="account"><span class="service-icon deezer">▥</span><div><h3>Deezer</h3><p id="deezerDetail">Checking your session…</p></div><span class="account-pill" id="deezerBadge">Checking</span></div>
+    <p class="account-help">GoFi uses your Deezer browser session for FLAC. A regular Deezer web login does not give this app access to that session.</p>
+    <div class="account-actions"><button class="secondary" id="openDeezer">Open Deezer on Mac ↗</button><button class="secondary" id="checkAccounts">Check connections</button></div>
+    <details class="token-details"><summary>Connect with a Deezer session token</summary><p>Paste your complete ARL token. It is sent securely to your Mac, checked with Deezer, then saved privately. GoFi never stores it in this browser.</p><form id="tokenForm"><label for="arlToken">Deezer ARL</label><input id="arlToken" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" minlength="100" maxlength="512" required><button class="primary" id="saveToken" type="submit">Connect Deezer</button></form></details>
+    <div class="account spotify-account"><span class="service-icon spotify">≋</span><div><h3>Spotify</h3><p id="spotifyDetail">Checking your session…</p></div><span class="account-pill" id="spotifyBadge">Checking</span></div><p class="account-help">Paste Spotify links using your Mac’s saved connection. Access tokens refresh when needed. Revoked access or new private-playlist permissions require signing in again on your Mac.</p>
+    <p id="accountMessage" class="message" role="status" hidden></p>
+    <div class="mac-note"><strong>Your Mac does the work.</strong><p>Keep it awake and online. Downloads go to your existing iCloud music folder. This site is restricted to your account.</p></div>
+  </div></dialog>
+</body>
+</html>

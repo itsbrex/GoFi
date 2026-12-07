@@ -1,0 +1,113 @@
+# GoFi web companion
+
+A small, private browser interface for the `gofi` CLI. You paste a Spotify or
+Deezer link on a phone; a Mac you own downloads, verifies and files the FLAC.
+
+The companion is not a hosted service. It is one loopback-only program on your
+own Mac plus a static page that you publish behind your own access control.
+
+## Components and data boundaries
+
+```text
+Signed-in browser
+  -> https://gofi.example.com        (your static site, restricted to you)
+  -> /api                            (your proxy; it adds the bearer token on the server)
+  -> your private tunnel
+  -> 127.0.0.1:<port>                (gofi-web on the Mac)
+  -> the gofi CLI, provider sessions and your music folder
+```
+
+- `web/companion/`: static HTML, CSS, JavaScript, manifest and icons. Only this
+  directory is published. No account or proxy secret belongs here.
+- `web/companion-card.html`: editable share-card source, outside the published root.
+- `cmd/gofi-web/` and `internal/companion/`: the Go API and its serial download worker.
+- A private state directory on the Mac (mode 0700) holds the configuration,
+  the proxy token, download staging and job history (files mode 0600).
+
+The API requires a random bearer token and rejects foreign origins. Requests that
+change something must also send JSON and the header `X-GoFi-Request: 1`. The
+bearer token lives on the proxy and on the Mac; it is never sent to the browser.
+Provider credentials stay on the Mac. The page uses no credential storage and no
+service worker.
+
+## Configuration
+
+Start the service with a private JSON file:
+
+```bash
+gofi-web -config /absolute/path/to/config.json
+```
+
+| Field | Meaning |
+| --- | --- |
+| `repo` | Folder that holds the `gofi` binary and its `.env` |
+| `addr` | Loopback address to listen on, for example `127.0.0.1:8769` |
+| `origin` | Exact HTTPS origin of your published page |
+| `token_file` | Private file (no group or world access) with 32 random bytes as hex |
+| `state_dir` | Private state directory |
+| `auth_helper`, `python` | The GoFi Companion sign-in helper and the Python that runs it |
+| `cloud_helper` | Script that files a verified track into the cloud folder |
+| `local_root`, `cloud_root` | Local link root and the cloud music root |
+| `metaflac`, `flac` | Paths of the FLAC tools |
+
+Every path must be absolute. The service refuses to start if it is not bound to a
+loopback address, if the origin is not an exact HTTPS origin, or if the token
+file is readable by others.
+
+## Supported flow
+
+1. Paste a full Spotify or Deezer track, album or playlist URL.
+2. Preview the provider metadata and the complete track count.
+3. Save. The server stores an idempotent job before it starts any work.
+4. The worker checks folder access, sign-in state and Deezer FLAC capability.
+5. `gofi` runs with quality 9 and concurrency 2. A matching file that already
+   exists can be linked instead of downloaded again.
+6. FLAC integrity and track identity are checked before a job is called
+   complete. ISRC wins when both sides have one; otherwise title and artist must
+   match after normalization.
+7. The cloud helper files each track with conflict policy `fail`.
+8. The library is paged and searchable. File responses support byte ranges.
+
+Collections over 2,000 tracks, incomplete provider results, local Spotify
+tracks and episodes are rejected. A partial CLI result, a wrong license, an
+unavailable format, a corrupt FLAC or an identity mismatch can never become a
+successful job. Verified files are kept for review. Cancel stops the whole
+process group.
+
+## Sign-in
+
+- Deezer: the GoFi Companion helper validates the session and the account's
+  capabilities. It can recover a usable session from a supported local browser.
+  A complete token can also be submitted in Connections; it is validated and
+  saved privately without entering command arguments or logs.
+- Spotify: the stored OAuth token is checked and refreshed by
+  `gofi auth spotify --check`. Revoked authorization needs an interactive
+  sign-in on the Mac. Private playlists need a scope this build does not request.
+- Sign-in state and format availability are separate results. A network timeout
+  must not be reported as an invalid session, and it must never cause a valid
+  session to be replaced.
+
+Account checks run in the background. Status requests return at once and the
+page polls for the result, so a slow provider cannot make a reachable Mac look
+offline.
+
+## Operate
+
+- Keep the Mac awake, signed in and online. `caffeinate` protects an active
+  download; it does not make a sleeping Mac reachable.
+- On macOS a background service needs your approval before it can read a cloud
+  folder (System Settings > Privacy & Security). Until then the library route
+  answers 503 and jobs stop at the folder check. This is not an empty library.
+- Run it under a launch agent of your own. Restart it only when no job is active.
+
+Build and test:
+
+```bash
+go test -race ./internal/companion ./cmd/gofi-web
+go vet ./internal/companion ./cmd/gofi-web
+node --check web/companion/app.js
+go build -o gofi-web ./cmd/gofi-web
+```
+
+The tests are offline fixtures. They do not prove a live download, a cloud
+folder transfer or a provider sign-in on your machine.
