@@ -22,7 +22,7 @@ func DownloadTrackWithoutMetadata(ctx context.Context, options DownloadTrackWith
 		return nil, fmt.Errorf("failed to fetch track info: %v", err)
 	}
 
-	trackData, err := GetTrackDownloadUrl(ctx, track, options.Quality)
+	trackData, _, err := GetTrackDownloadUrlWithFallback(ctx, track, options.Quality)
 	if err != nil || trackData == nil {
 		logger.Debug("Failed to retrieve downloadable URL: %v", err)
 		return nil, fmt.Errorf("failed to retrieve downloadable URL: %v", err)

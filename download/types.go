@@ -26,6 +26,7 @@ type DownloadTrackOptions struct {
 	CoverMode  string                                          // Optional cover handling: embed, file, both, or none. Empty keeps the default embed behavior.
 	CoverName  string                                          // Optional cover image filename for file/both cover modes. Empty uses cover.jpg.
 	SaveToDir  string                                          // The directory where the track will be saved.
+	Filename   string                                          // The filename to use for the track (without extension).
 	SavePath   string                                          // Optional exact path where the track will be saved.
 	OnProgress func(progress float64, downloaded, total int64) // The progress callback function.
 }
