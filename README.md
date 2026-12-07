@@ -344,7 +344,7 @@ Specify quality with the `-q` flag:
 | 11 | The format or an account capability is not available | No |
 | 12 | Network: the provider could not be reached | Yes, after a pause |
 | 13 | The provider asked for a pause (rate limit) | Yes, but not before the provider's deadline |
-| 14 | The provider answered with a server error | Yes, after a pause |
+| 14 | The provider answered with an error status, or with something that is not an answer | Yes, after a pause |
 | 15 | Configuration: a bad link or missing setup | No |
 | 20 | Interrupted by the machine, for example a full disk | After the cause is fixed |
 | 21 | Some tracks failed or need a look | Read the result file |
@@ -373,11 +373,16 @@ A sign-in error, a provider deadline and a network outage stop the batch at once
 - `provider` names the provider when the status is `auth_required` or `rate_limited`.
 - `retry_after_at` appears only when a provider gave a deadline. It is an absolute UTC time; do not call again before it.
 - `reason` is `disk_full` when the disk ran out of space.
+- `message` is for people. Links in it are cut down: no session id and no signed link is shown, here, on the screen or in the debug log. Its wording can change; scripts read `outcome`, `status` and `exit_code`.
+
+An album, a playlist and a single track get a folder inside the output folder, named after the album, the playlist or the artist. That name comes from the provider. A name that would lead out of the output folder, such as `..`, is used as one plain folder name instead, so nothing is written outside the folder you chose.
 
 ## Troubleshooting
 
 - Run `./gofi auth spotify --check` for a noninteractive Spotify diagnostic. Run `./gofi auth spotify` only when it reports that authorization is required (exit code 10). A timeout or a server error (exit codes 12 and 14) leaves the stored sign-in unchanged and is not fixed by signing in again.
 - `./gofi auth deezer` checks the saved session first. When Deezer cannot be reached it says so, exits with code 12 and leaves the saved session alone; it searches your browsers only after Deezer has rejected the saved session.
+- A `DEEZER_ARL` set in your shell wins over the saved file. When it holds another session than the one `./gofi auth deezer` just saved, the command says so. Remove it there (`unset DEEZER_ARL`, and the line that sets it in your shell setup), then run the command again.
+- A download that ends with exit code 10 and names Deezer means that Deezer no longer accepts the saved session. Run `./gofi auth deezer`.
 - If downloads fail, try increasing the log level with `-l debug` for more information
 - ARL tokens expire periodically, so you may need to obtain a new one if you haven't used the tool in a while
 
