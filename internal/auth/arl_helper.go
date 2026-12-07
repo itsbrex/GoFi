@@ -6,10 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/d-fi/GoFi/internal/safefile"
 )
 
 const deezerUserDataURL = "https://www.deezer.com/ajax/gw-light.php"
@@ -175,44 +180,46 @@ func isValidARLChar(r rune) bool {
 		r == '+' || r == '/' || r == '='
 }
 
-// SaveARLToEnv saves the ARL token to a .env file
-func SaveARLToEnv(arl string) error {
-	envPath := ".env"
+// sessionLine matches the line of an environment file that sets the session.
+var sessionLine = regexp.MustCompile(`^\s*(?:export\s+)?DEEZER_ARL\s*=`)
 
-	// Clean the ARL token - remove any control characters
-	var cleanARL strings.Builder
-	for _, r := range arl {
-		if r >= 32 && r <= 126 {
-			cleanARL.WriteRune(r)
-		}
+// SaveARLToFile saves the session in the environment file at path. Only the
+// DEEZER_ARL line changes. The file is replaced in one step and can be read by
+// its owner only. A link is written through, so the link itself stays.
+func SaveARLToFile(path, arl string) error {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	content, err := os.ReadFile(target)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read environment file: %w", err)
 	}
 
-	// Read existing .env file if it exists
-	content := ""
-	if data, err := os.ReadFile(envPath); err == nil {
-		content = string(data)
+	line := "DEEZER_ARL=" + cleanARLToken(arl)
+	var lines []string
+	if trimmed := strings.TrimRight(string(content), "\n"); trimmed != "" {
+		lines = strings.Split(trimmed, "\n")
 	}
-
-	// Check if DEEZER_ARL already exists
-	lines := strings.Split(content, "\n")
-	found := false
-	for i, line := range lines {
-		if strings.HasPrefix(line, "DEEZER_ARL=") {
-			lines[i] = fmt.Sprintf("DEEZER_ARL=%s", cleanARL.String())
-			found = true
+	replaced := false
+	for i, existing := range lines {
+		if sessionLine.MatchString(existing) {
+			lines[i] = line
+			replaced = true
 			break
 		}
 	}
-
-	// If not found, append it
-	if !found {
-		if len(lines) > 0 && lines[len(lines)-1] != "" {
-			lines = append(lines, "")
-		}
-		lines = append(lines, fmt.Sprintf("DEEZER_ARL=%s", cleanARL.String()))
+	if !replaced {
+		lines = append(lines, line)
 	}
+	if err := safefile.WritePrivateFile(target, []byte(strings.Join(lines, "\n")+"\n")); err != nil {
+		return fmt.Errorf("write environment file: %w", err)
+	}
+	return nil
+}
 
-	// Write back to file
-	newContent := strings.Join(lines, "\n")
-	return os.WriteFile(envPath, []byte(newContent), 0644)
+// SaveARLToEnv saves the ARL token to the .env file in the current folder.
+// Prefer SaveARLToFile with the file the session was loaded from.
+func SaveARLToEnv(arl string) error {
+	return SaveARLToFile(".env", arl)
 }

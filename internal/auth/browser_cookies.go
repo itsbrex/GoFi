@@ -18,6 +18,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/pbkdf2"
@@ -39,7 +41,23 @@ const (
 type CookieReader struct {
 	browser BrowserType
 	os      string
+
+	// The keychain is asked once per reader, not once per cookie.
+	passwordOnce sync.Once
+	password     string
+	passwordErr  error
 }
+
+// ErrInteractiveRequired means the macOS keychain did not answer in time,
+// usually because it is showing a dialog and waiting for a person at the Mac.
+var ErrInteractiveRequired = errors.New("the macOS keychain is waiting for approval at the Mac")
+
+var (
+	// securityTool is the macOS keychain command-line tool.
+	securityTool = "security"
+	// keychainTimeout is how long one keychain lookup may take.
+	keychainTimeout = 10 * time.Second
+)
 
 // NewCookieReader creates a new cookie reader for the specified browser
 func NewCookieReader(browser BrowserType) *CookieReader {
@@ -72,6 +90,9 @@ func (cr *CookieReader) GetDeezerARLs() ([]string, error) {
 		for _, cookiePath := range cookiePaths {
 			for _, domain := range []string{".deezer.com", "deezer.com", "www.deezer.com"} {
 				arl, cookieErr := cr.getChromiumCookie(cookiePath, "arl", domain)
+				if errors.Is(cookieErr, ErrInteractiveRequired) {
+					return nil, cookieErr
+				}
 				if cookieErr != nil || arl == "" {
 					continue
 				}
@@ -390,8 +411,14 @@ func (cr *CookieReader) decryptChromiumCookieMac(encrypted []byte) (string, erro
 	return cr.decryptAES128CBC(key, encrypted)
 }
 
-// getChromePassword retrieves Chrome's Safe Storage password from macOS Keychain
+// getChromePassword retrieves Chrome's Safe Storage password from macOS Keychain.
+// The answer, including a timeout, is kept for the life of the reader.
 func (cr *CookieReader) getChromePassword() (string, error) {
+	cr.passwordOnce.Do(func() { cr.password, cr.passwordErr = cr.lookUpChromePassword() })
+	return cr.password, cr.passwordErr
+}
+
+func (cr *CookieReader) lookUpChromePassword() (string, error) {
 	// Different browsers use different keychain entries
 	var service, account string
 
@@ -413,9 +440,16 @@ func (cr *CookieReader) getChromePassword() (string, error) {
 		account = "Chrome"
 	}
 
-	// Use the security command to get the password from keychain
-	cmd := exec.Command("security", "find-generic-password", "-w", "-s", service, "-a", account)
+	// Ask the keychain, but never wait on it for long: on an unattended Mac
+	// it may show a dialog that nobody is there to answer.
+	ctx, cancel := context.WithTimeout(context.Background(), keychainTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, securityTool, "find-generic-password", "-w", "-s", service, "-a", account)
+	cmd.WaitDelay = 500 * time.Millisecond
 	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", ErrInteractiveRequired
+	}
 	if err != nil {
 		// Fallback to default password if keychain access fails
 		return "Chrome Safe Storage", nil
@@ -669,6 +703,10 @@ func findValidBrowserARL(
 
 	for _, browser := range browsers {
 		arlValues, err := read(browser)
+		if errors.Is(err, ErrInteractiveRequired) {
+			// Do not go on to other browsers: each could raise another dialog.
+			return "", "", fmt.Errorf("%s: %w", browser, err)
+		}
 		if err != nil || len(arlValues) == 0 {
 			continue
 		}
