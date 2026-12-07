@@ -55,7 +55,7 @@ func (dm *DisplayManager) PrintHeader(text string) {
 }
 
 // PrintInfo prints an info message
-func (dm *DisplayManager) PrintInfo(format string, args ...interface{}) {
+func (dm *DisplayManager) PrintInfo(format string, args ...any) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
@@ -64,7 +64,7 @@ func (dm *DisplayManager) PrintInfo(format string, args ...interface{}) {
 }
 
 // PrintSuccess prints a success message
-func (dm *DisplayManager) PrintSuccess(format string, args ...interface{}) {
+func (dm *DisplayManager) PrintSuccess(format string, args ...any) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
@@ -73,7 +73,7 @@ func (dm *DisplayManager) PrintSuccess(format string, args ...interface{}) {
 }
 
 // PrintError prints an error message
-func (dm *DisplayManager) PrintError(format string, args ...interface{}) {
+func (dm *DisplayManager) PrintError(format string, args ...any) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
@@ -82,7 +82,7 @@ func (dm *DisplayManager) PrintError(format string, args ...interface{}) {
 }
 
 // PrintWarning prints a warning message
-func (dm *DisplayManager) PrintWarning(format string, args ...interface{}) {
+func (dm *DisplayManager) PrintWarning(format string, args ...any) {
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 

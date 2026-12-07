@@ -46,13 +46,13 @@ func GetARLToken() (string, error) {
 // cleanARLToken removes any control characters from the ARL token
 func cleanARLToken(arl string) string {
 	// Clean the ARL token - remove any control characters
-	cleanARL := ""
+	var cleanARL strings.Builder
 	for _, r := range arl {
 		if r >= 32 && r <= 126 {
-			cleanARL += string(r)
+			cleanARL.WriteRune(r)
 		}
 	}
-	return strings.TrimSpace(cleanARL)
+	return strings.TrimSpace(cleanARL.String())
 }
 
 // ValidateARLToken performs basic validation on an ARL token
@@ -161,10 +161,10 @@ func SaveARLToEnv(arl string) error {
 	envPath := ".env"
 
 	// Clean the ARL token - remove any control characters
-	cleanARL := ""
+	var cleanARL strings.Builder
 	for _, r := range arl {
 		if r >= 32 && r <= 126 {
-			cleanARL += string(r)
+			cleanARL.WriteRune(r)
 		}
 	}
 
@@ -179,7 +179,7 @@ func SaveARLToEnv(arl string) error {
 	found := false
 	for i, line := range lines {
 		if strings.HasPrefix(line, "DEEZER_ARL=") {
-			lines[i] = fmt.Sprintf("DEEZER_ARL=%s", cleanARL)
+			lines[i] = fmt.Sprintf("DEEZER_ARL=%s", cleanARL.String())
 			found = true
 			break
 		}
@@ -190,7 +190,7 @@ func SaveARLToEnv(arl string) error {
 		if len(lines) > 0 && lines[len(lines)-1] != "" {
 			lines = append(lines, "")
 		}
-		lines = append(lines, fmt.Sprintf("DEEZER_ARL=%s", cleanARL))
+		lines = append(lines, fmt.Sprintf("DEEZER_ARL=%s", cleanARL.String()))
 	}
 
 	// Write back to file

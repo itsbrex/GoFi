@@ -43,94 +43,94 @@ var (
 )
 
 // Success prints a success message in green
-func Success(format string, a ...interface{}) {
+func Success(format string, a ...any) {
 	fmt.Println(successColor(format, a...))
 }
 
 // SuccessBold prints a bold success message in green
-func SuccessBold(format string, a ...interface{}) {
+func SuccessBold(format string, a ...any) {
 	fmt.Println(successBold(format, a...))
 }
 
 // Error prints an error message in red
-func Error(format string, a ...interface{}) {
+func Error(format string, a ...any) {
 	fmt.Fprintln(os.Stderr, errorColor(format, a...))
 }
 
 // ErrorBold prints a bold error message in red
-func ErrorBold(format string, a ...interface{}) {
+func ErrorBold(format string, a ...any) {
 	fmt.Fprintln(os.Stderr, errorBold(format, a...))
 }
 
 // Warning prints a warning message in yellow
-func Warning(format string, a ...interface{}) {
+func Warning(format string, a ...any) {
 	fmt.Println(warningColor(format, a...))
 }
 
 // WarningBold prints a bold warning message in yellow
-func WarningBold(format string, a ...interface{}) {
+func WarningBold(format string, a ...any) {
 	fmt.Println(warningBold(format, a...))
 }
 
 // Info prints an info message in blue
-func Info(format string, a ...interface{}) {
+func Info(format string, a ...any) {
 	fmt.Println(infoColor(format, a...))
 }
 
 // InfoBold prints a bold info message in blue
-func InfoBold(format string, a ...interface{}) {
+func InfoBold(format string, a ...any) {
 	fmt.Println(infoBold(format, a...))
 }
 
 // Header prints a header message in cyan and bold
-func Header(format string, a ...interface{}) {
+func Header(format string, a ...any) {
 	fmt.Println(headerColor(format, a...))
 }
 
 // Highlight prints highlighted text in magenta
-func Highlight(format string, a ...interface{}) {
+func Highlight(format string, a ...any) {
 	fmt.Println(highlightColor(format, a...))
 }
 
 // Dim prints dimmed text
-func Dim(format string, a ...interface{}) {
+func Dim(format string, a ...any) {
 	fmt.Println(dimColor(format, a...))
 }
 
 // Print functions that return strings (for inline use)
 
 // SuccessString returns a success-colored string
-func SuccessString(format string, a ...interface{}) string {
+func SuccessString(format string, a ...any) string {
 	return successColor(format, a...)
 }
 
 // ErrorString returns an error-colored string
-func ErrorString(format string, a ...interface{}) string {
+func ErrorString(format string, a ...any) string {
 	return errorColor(format, a...)
 }
 
 // WarningString returns a warning-colored string
-func WarningString(format string, a ...interface{}) string {
+func WarningString(format string, a ...any) string {
 	return warningColor(format, a...)
 }
 
 // InfoString returns an info-colored string
-func InfoString(format string, a ...interface{}) string {
+func InfoString(format string, a ...any) string {
 	return infoColor(format, a...)
 }
 
 // HeaderString returns a header-colored string
-func HeaderString(format string, a ...interface{}) string {
+func HeaderString(format string, a ...any) string {
 	return headerColor(format, a...)
 }
 
 // HighlightString returns a highlighted string
-func HighlightString(format string, a ...interface{}) string {
+func HighlightString(format string, a ...any) string {
 	return highlightColor(format, a...)
 }
 
 // DimString returns a dimmed string
-func DimString(format string, a ...interface{}) string {
+func DimString(format string, a ...any) string {
 	return dimColor(format, a...)
 }
 
@@ -141,26 +141,26 @@ const (
 )
 
 // PrintWithIcon prints a message with an icon
-func PrintWithIcon(icon, format string, a ...interface{}) {
+func PrintWithIcon(icon, format string, a ...any) {
 	fmt.Printf("%s %s\n", icon, fmt.Sprintf(format, a...))
 }
 
 // SuccessWithIcon prints a success message with a checkmark
-func SuccessWithIcon(format string, a ...interface{}) {
+func SuccessWithIcon(format string, a ...any) {
 	fmt.Println(successColor("%s %s", IconSuccess, fmt.Sprintf(format, a...)))
 }
 
 // ErrorWithIcon prints an error message with an X
-func ErrorWithIcon(format string, a ...interface{}) {
+func ErrorWithIcon(format string, a ...any) {
 	fmt.Fprintln(os.Stderr, errorColor("%s %s", IconError, fmt.Sprintf(format, a...)))
 }
 
 // WarningWithIcon prints a warning message with a warning symbol
-func WarningWithIcon(format string, a ...interface{}) {
+func WarningWithIcon(format string, a ...any) {
 	fmt.Println(warningColor("%s %s", IconWarning, fmt.Sprintf(format, a...)))
 }
 
 // InfoWithIcon prints an info message with an info symbol
-func InfoWithIcon(format string, a ...interface{}) {
+func InfoWithIcon(format string, a ...any) {
 	fmt.Println(infoColor("%s %s", IconInfo, fmt.Sprintf(format, a...)))
 }

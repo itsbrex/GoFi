@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -244,6 +245,9 @@ func chromiumCookiePaths(root string) ([]string, error) {
 
 func firefoxCookiePaths(profilesDir string) ([]string, error) {
 	entries, err := os.ReadDir(profilesDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.New("no Firefox profile found")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read Firefox profiles directory: %w", err)
 	}
@@ -423,7 +427,7 @@ func (cr *CookieReader) getChromePassword() (string, error) {
 func (cr *CookieReader) decryptChromiumCookieWindows(encrypted []byte) (string, error) {
 	// On Windows, Chrome uses DPAPI
 	// This is a placeholder - actual implementation would use Windows DPAPI
-	return "", errors.New("Windows cookie decryption not implemented")
+	return "", errors.New("cookie decryption on Windows is not implemented")
 }
 
 // decryptChromiumCookieLinux decrypts Chrome cookies on Linux
@@ -517,17 +521,15 @@ func (cr *CookieReader) decryptAES128CBC(key, encrypted []byte) (string, error) 
 	if len(result) > 100 && len(result) > 1 {
 		firstChar := result[0]
 		// If first character is not a hex digit but the rest looks like an ARL token
-		if !((firstChar >= '0' && firstChar <= '9') || (firstChar >= 'a' && firstChar <= 'f')) {
+		if !isLowerHex(rune(firstChar)) {
 			// Check if everything after the first character looks like a valid ARL token
 			possibleARL := result[1:]
 			isValidARL := true
 			hexCount := 0
 			for _, char := range possibleARL {
-				if (char >= 'a' && char <= 'f') || (char >= '0' && char <= '9') {
+				if isLowerHex(char) {
 					hexCount++
-				} else if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
-					char == '_' || char == '-' || char == '.' || char == '~' ||
-					char == '+' || char == '/' || char == '=') {
+				} else if !isASCIILetter(char) && !strings.ContainsRune("_-.~+/=", char) {
 					isValidARL = false
 					break
 				}
@@ -572,7 +574,7 @@ func (cr *CookieReader) getFirefoxCookie(dbPath, name, domain string) (string, e
 func (cr *CookieReader) getSafariCookie(dbPath, name, domain string) (string, error) {
 	// Safari uses a binary plist format for cookies
 	// This is a placeholder - actual implementation would parse .binarycookies format
-	return "", errors.New("Safari cookie reading not implemented")
+	return "", errors.New("cookie reading from Safari is not implemented")
 }
 
 func copyCookieDB(source string) (path string, err error) {
@@ -710,8 +712,8 @@ func ParseCookieString(cookieString string) (string, error) {
 
 	// Parse cookie string format: "name=value; name2=value2; ..."
 	if strings.Contains(cookieString, "=") {
-		cookies := strings.Split(cookieString, ";")
-		for _, cookie := range cookies {
+		cookies := strings.SplitSeq(cookieString, ";")
+		for cookie := range cookies {
 			parts := strings.SplitN(strings.TrimSpace(cookie), "=", 2)
 			if len(parts) == 2 && strings.ToLower(parts[0]) == "arl" {
 				value := strings.TrimSpace(parts[1])
@@ -729,7 +731,7 @@ func ParseCookieString(cookieString string) (string, error) {
 		// Validate it looks like an ARL token
 		validChars := true
 		for _, r := range cookieString {
-			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
+			if !isASCIILetter(r) && !isASCIIDigit(r) && r != '_' && r != '-' {
 				validChars = false
 				break
 			}
@@ -740,4 +742,19 @@ func ParseCookieString(cookieString string) (string, error) {
 	}
 
 	return "", errors.New("ARL cookie not found in cookie string")
+}
+
+// isLowerHex reports whether c is a lower-case hexadecimal digit.
+func isLowerHex(c rune) bool {
+	return isASCIIDigit(c) || (c >= 'a' && c <= 'f')
+}
+
+// isASCIIDigit reports whether c is an ASCII decimal digit.
+func isASCIIDigit(c rune) bool {
+	return c >= '0' && c <= '9'
+}
+
+// isASCIILetter reports whether c is an ASCII letter.
+func isASCIILetter(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }

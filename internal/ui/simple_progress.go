@@ -68,10 +68,7 @@ func (sp *SimpleProgress) render() {
 	}
 
 	// Calculate progress percentage
-	percent := int(float64(sp.current) * 100 / float64(sp.total))
-	if percent > 100 {
-		percent = 100
-	}
+	percent := min(int(float64(sp.current)*100/float64(sp.total)), 100)
 
 	// Format sizes
 	currentMB := float64(sp.current) / 1024 / 1024
@@ -96,10 +93,7 @@ func (sp *SimpleProgress) render() {
 
 	// Build progress bar
 	barWidth := 20
-	filled := int(float64(barWidth) * float64(percent) / 100)
-	if filled > barWidth {
-		filled = barWidth
-	}
+	filled := min(int(float64(barWidth)*float64(percent)/100), barWidth)
 
 	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 

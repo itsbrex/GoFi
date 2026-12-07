@@ -310,8 +310,9 @@ func (s *AuthService) startCallbackServer() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", s.handleCallback)
 	s.server = &http.Server{
-		Addr:    callbackAddr,
-		Handler: mux,
+		Addr:              callbackAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	listener, err := net.Listen("tcp", callbackAddr)
@@ -337,19 +338,14 @@ func (s *AuthService) startCallbackServer() error {
 func (s *AuthService) stopCallbackServer(ctx context.Context) {
 	if s.server != nil {
 		log.Println("Shutting down callback server...")
-		// Create a context with timeout for shutdown
-		// Use a background context for shutdown if the original ctx is already done.
-		shutdownCtx := context.Background()
-		if ctx.Err() == nil {
-			var cancel context.CancelFunc
-			shutdownCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-		} else {
-			// If parent context is done, give shutdown a fixed timeout.
-			var cancel context.CancelFunc
-			shutdownCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+		// Shut down under the caller's context while it is alive. If it is
+		// already done, use a fresh one so shutdown still gets its five seconds.
+		parent := ctx
+		if ctx.Err() != nil {
+			parent = context.Background()
 		}
+		shutdownCtx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
 
 		if err := s.server.Shutdown(shutdownCtx); err != nil {
 			log.Printf("Callback server shutdown error: %v", err)
@@ -369,7 +365,7 @@ func (s *AuthService) handleCallback(w http.ResponseWriter, r *http.Request) {
 	receivedState := r.FormValue("state")
 	if receivedState != state {
 		http.Error(w, "State mismatch", http.StatusBadRequest)
-		log.Printf("State mismatch: expected %s, got %s", state, receivedState)
+		log.Print("Spotify callback rejected: state mismatch")
 		// Don't send nil to channel here, let the main flow time out or handle missing client
 		return
 	}

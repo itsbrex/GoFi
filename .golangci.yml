@@ -28,6 +28,12 @@ linters:
         - "fmt.Fprint"
         - "fmt.Fprintf"
         - "fmt.Fprintln"
+        - "(*github.com/fatih/color.Color).Print"
+        - "(*github.com/fatih/color.Color).Printf"
+        - "(*github.com/fatih/color.Color).Println"
+        - "(*github.com/fatih/color.Color).Fprint"
+        - "(*github.com/fatih/color.Color).Fprintf"
+        - "(*github.com/fatih/color.Color).Fprintln"
     revive:
       rules:
         - name: exported
@@ -71,6 +77,29 @@ linters:
         linters:
           - gosec
         text: "G104"
+      # Chromium derives its cookie key with PBKDF2-HMAC-SHA1 by design.
+      - path: internal/auth/
+        linters:
+          - gosec
+        text: "G401|G505"
+      # The Deezer session travels as a request cookie. Secure, HttpOnly and
+      # SameSite are Set-Cookie attributes; a client never sends them.
+      - path: internal/auth/arl_helper\.go$
+        linters:
+          - gosec
+        text: "G124"
+      # Fixed helper programs (the macOS keychain tool, the system URL
+      # opener) chosen from a table, never from user input.
+      - path: internal/(auth/browser_cookies|services/spotify/auth)\.go$
+        linters:
+          - gosec
+        text: "G204"
+      # A token file name is not a credential, and writing the OAuth token
+      # to the user's private token file is this package's purpose.
+      - path: internal/services/spotify/
+        linters:
+          - gosec
+        text: "G101|G117"
       # Test doubles echo request parameters back into responses. They are
       # never rendered as HTML.
       - path: _test\.go$

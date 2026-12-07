@@ -99,6 +99,13 @@ func TestFirefoxCookiePathsIncludeAllProfiles(t *testing.T) {
 	}
 }
 
+func TestFirefoxCookiePathsReportNoProfileWhenFirefoxWasNeverInstalled(t *testing.T) {
+	_, err := firefoxCookiePaths(filepath.Join(t.TempDir(), "Profiles"))
+	if err == nil || err.Error() != "no Firefox profile found" {
+		t.Fatalf("firefoxCookiePaths() error = %v, want no Firefox profile found", err)
+	}
+}
+
 func TestCopyCookieDBCreatesUniquePrivateFiles(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "Cookies")
 	if err := os.WriteFile(source, []byte("cookie-db"), 0o600); err != nil {
