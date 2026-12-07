@@ -135,9 +135,12 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			return nil, errors.New("job history is invalid; recover it before starting")
 		}
 		for _, j := range s.jobs {
+			// A queued job never started: it stays in the queue and the
+			// worker takes it up. The one that was running is kept for the
+			// person: what it had finished is still in its folder.
 			switch j.Status {
-			case "queued", "running":
-				j.rest("interrupted", "", "Mac service restarted. Review files, then retry.")
+			case "running":
+				j.rest("interrupted", "service_restarted", "GoFi on your Mac restarted during this download. Completed files are preserved. Retry to continue.")
 			case "retry_wait", "needs_auth":
 				s.regate(j)
 			}
@@ -221,6 +224,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/cancel"):
 		s.cancelJob(w, r)
+	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/retry"):
+		s.retryJob(w, r)
 	case r.Method == "GET" && r.URL.Path == "/api/library":
 		files, e := s.library()
 		if e != nil {

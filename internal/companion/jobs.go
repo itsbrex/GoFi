@@ -61,13 +61,17 @@ type Job struct {
 	// While the job waits behind a gate: whose gate, the failed tries so far,
 	// the next try, whether that time is the provider's own deadline, and
 	// since when the tries have been failing.
-	Provider  string     `json:"provider,omitempty"`
-	Attempt   int        `json:"attempt,omitempty"`
-	RetryAt   *time.Time `json:"retry_at,omitempty"`
-	Deadline  bool       `json:"deadline,omitempty"`
-	HeldSince *time.Time `json:"held_since,omitempty"`
-	cancel    context.CancelFunc
+	Provider  string             `json:"provider,omitempty"`
+	Attempt   int                `json:"attempt,omitempty"`
+	RetryAt   *time.Time         `json:"retry_at,omitempty"`
+	Deadline  bool               `json:"deadline,omitempty"`
+	HeldSince *time.Time         `json:"held_since,omitempty"`
+	cancel    context.CancelFunc // set while a run of this job is under way
+	retried   time.Time          // the last retry by hand
 }
+
+// At most this many jobs are still to be done at one time.
+const queueLimit = 10
 
 func waiting(status string) bool {
 	return status == "queued" || status == "retry_wait" || status == "needs_auth"
@@ -160,17 +164,11 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.previews[source.URL]
 	if !ok || time.Since(p.At) > 30*time.Minute {
 		s.mu.Unlock()
-		fail(w, "Preview this link again before downloading.")
+		// The code lets the page preview again by itself and send the same request.
+		respond(w, 422, map[string]string{"error": "Preview this link again before downloading.", "code": "preview_required"})
 		return
 	}
-	// A job that waits for a sign-in or for its next try is still to be done.
-	active := 0
-	for _, j := range s.jobs {
-		if j.Status == "running" || waiting(j.Status) {
-			active++
-		}
-	}
-	if active >= 10 {
+	if s.activeLocked() >= queueLimit {
 		s.mu.Unlock()
 		respond(w, 429, map[string]string{"error": "Queue is full. Wait for a download to finish."})
 		return
@@ -187,6 +185,60 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 	respond(w, 202, j)
 	s.mu.Unlock()
 	s.poke()
+}
+
+// activeLocked counts the jobs that are still to be done. One that waits for
+// a sign-in or for its next try is among them.
+func (s *Server) activeLocked() int {
+	active := 0
+	for _, j := range s.jobs {
+		if j.Status == "running" || waiting(j.Status) {
+			active++
+		}
+	}
+	return active
+}
+
+// retryJob puts a stopped job back in the queue: the same job and the same
+// folder, so what is already downloaded is not fetched again. A job that is
+// still to be done, or done, is answered as it is: a second tap, or a tap
+// whose answer was lost, changes nothing. No gate is touched: the job waits
+// for its provider like every other job.
+func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/retry")
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var j *Job
+	for _, each := range s.jobs {
+		if each.ID == id {
+			j = each
+		}
+	}
+	switch {
+	case j == nil:
+		respond(w, 404, map[string]string{"error": "Download not found."})
+	case j.Status == "running" || waiting(j.Status) || j.Status == "complete":
+		respond(w, 200, j)
+	case j.cancel != nil:
+		// A canceled run takes a moment to stop, and would end the new one.
+		respond(w, 409, map[string]string{"error": "This download is still stopping. Retry in a moment."})
+	case now.Sub(j.retried) < time.Minute:
+		respond(w, 429, map[string]string{"error": "This download was retried less than a minute ago. Wait a minute, then retry."})
+	case s.activeLocked() >= queueLimit:
+		respond(w, 429, map[string]string{"error": "Queue is full. Wait for a download to finish."})
+	default:
+		before := *j
+		j.rest("queued", "", "Waiting for your Mac")
+		j.retried = now
+		if e := s.saveLocked(); e != nil {
+			*j = before
+			fail(w, "Could not save this retry. Nothing was started.")
+			return
+		}
+		respond(w, 200, j)
+		s.poke()
+	}
 }
 
 func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
@@ -378,7 +430,13 @@ func (s *Server) runJob(j *Job) {
 	j.Message = "Checking iCloud folder access"
 	_ = s.saveLocked()
 	s.mu.Unlock()
-	defer cancel()
+	defer func() {
+		cancel()
+		// The run is over: from now on the job can be started again.
+		s.mu.Lock()
+		j.cancel = nil
+		s.mu.Unlock()
+	}()
 	// Only folder access "blocks" a job: nothing but the person can lift it.
 	if _, e := s.library(); e != nil {
 		s.end(j, "blocked", "", "Your Mac cannot open the iCloud music folder. Finish macOS file access approval, then retry.")

@@ -114,8 +114,9 @@ func TestQueueIdempotencyAndRestart(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if restarted.jobs[0].Status != "interrupted" || restarted.step() {
-		t.Fatal("replayed interrupted job")
+	// A job that never started loses nothing by a restart: it stays in the queue.
+	if restarted.jobs[0].Status != "queued" {
+		t.Fatalf("a queued job is %s after a restart", restarted.jobs[0].Status)
 	}
 	w := request(s, "POST", "/api/jobs/"+s.jobs[0].ID+"/cancel", "{}", "Bearer "+s.token, s.cfg.Origin, "1")
 	if w.Code != 200 {
