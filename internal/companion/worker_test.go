@@ -35,6 +35,26 @@ func TestACanceledJobStaysCanceledWhateverLandsAfterwards(t *testing.T) {
 	same(t, "gofi runs", len(w.runs), 1)
 }
 
+// Cancel stops what is still to be done. A job at rest stays as it is: its
+// state, what the person reads, and the time its folder is kept from.
+func TestCancelLeavesAJobAtRestAsItIs(t *testing.T) {
+	for state, run := range map[string]func(*Job, string) fetched{"complete": nil, "interrupted": interruptedRun} {
+		t.Run(state, func(t *testing.T) {
+			w := newWorld(t)
+			if run != nil {
+				w.got = run
+			}
+			j := w.add(deezer(1))
+			w.work()
+			same(t, "state", j.Status, state)
+			before := picture(j)
+			w.cancel(j)
+			same(t, "the job", picture(j), before)
+			same(t, "the job file", states(w.onDisk()...), []string{state})
+		})
+	}
+}
+
 // The page shows when a job last changed. Progress, starting to wait and
 // coming to rest each move that time.
 func TestEveryChangeOfAJobMovesItsChangeTime(t *testing.T) {

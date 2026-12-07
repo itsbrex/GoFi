@@ -140,7 +140,7 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 			// person: what it had finished is still in its folder.
 			switch j.Status {
 			case "running":
-				j.rest("interrupted", "service_restarted", "GoFi on your Mac restarted during this download. Completed files are preserved. Retry to continue.")
+				j.rest("interrupted", "service_restarted", "GoFi on your Mac restarted during this download. "+keptNote+" Retry to continue.")
 			case "retry_wait", "needs_auth":
 				s.regate(j)
 			}
@@ -219,9 +219,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "POST" && r.URL.Path == "/api/jobs":
 		s.enqueue(w, r)
 	case r.Method == "GET" && r.URL.Path == "/api/jobs":
-		s.mu.Lock()
-		respond(w, 200, s.jobs)
-		s.mu.Unlock()
+		s.listJobs(w, r)
+	case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/api/jobs/"):
+		s.showJob(w, r)
 	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/cancel"):
 		s.cancelJob(w, r)
 	case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/jobs/") && strings.HasSuffix(r.URL.Path, "/retry"):

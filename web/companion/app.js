@@ -7,7 +7,8 @@ const icon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5
 document.addEventListener('pointerdown', () => document.documentElement.dataset.input = 'pointer', { passive: true });
 document.addEventListener('keydown', () => document.documentElement.dataset.input = 'keyboard');
 
-async function api(path, body, timeout = 30000) {
+// api asks the Mac. `held` is for an answer the caller keeps: it carries the tag of that answer, and the Mac may say "unchanged" (null) in place of sending it again.
+async function api(path, body, timeout = 30000, held) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   // away marks an error that is no answer from the Mac. An error without it is the Mac's own refusal.
@@ -15,10 +16,13 @@ async function api(path, body, timeout = 30000) {
   try {
     const options = { signal: controller.signal, cache: 'no-store', credentials: 'same-origin', headers: {} };
     if (body !== undefined) Object.assign(options, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GoFi-Request': '1' }, body: JSON.stringify(body) });
+    if (held?.tag) options.headers['If-None-Match'] = held.tag;
     const response = await fetch('/api' + path, options);
+    if (held && response.status === 304) return null;
     if (!(response.headers.get('content-type') || '').includes('application/json')) throw away('Connection needs attention. Reload to sign in, or check that your Mac is awake.');
     const data = await response.json();
     if (!response.ok) throw Object.assign(new Error(data.error || 'Could not complete this request.'), { code: data.code });
+    if (held) held.tag = response.headers.get('etag') || '';
     return data;
   } catch (error) {
     if (error.name === 'AbortError') throw away('Your Mac is taking longer than expected. Check Activity before retrying.');
@@ -237,6 +241,32 @@ function pendingCard(item) {
   const note = item.error ? `Your Mac did not take this download: ${item.error} It is tried again later.` : saved ? 'Saved on this device. It is sent when your Mac answers.' : 'This browser could not save this download. Keep this page open: it is sent when your Mac answers.';
   return `<article class="job"><div class="job-top"><img class="cover" src="${e(item.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(item.title)}</h2><p class="job-date">${e(item.artist)} · ${e(when(item.at))}</p></div><span class="job-status ${item.error ? 'warning' : ''}">Pending</span></div><p class="job-message">${e(note)}</p><div class="job-footer"><small>Not on your Mac yet</small><button class="secondary" data-job-action="forget" data-id="${e(item.key)}">Remove</button></div></article>`;
 }
+// The saved files of a job are read when the person opens their list, and kept while the job stays as it is.
+const opened = new Set(); // the jobs whose list of files is open
+const filesOf = new Map(); // job ID → what was read for it: { at: the job's change time, files or error }
+const read = job => { const kept = filesOf.get(job.id); return kept?.at === job.updated_at ? kept : {}; };
+function filesList(job) {
+  // An older Mac sends the files with the job list.
+  const count = job.file_count ?? job.files?.length;
+  if (!count) return '';
+  const open = opened.has(job.id);
+  const { files = job.files, error } = read(job);
+  const inside = !open ? '' : files ? files.map(file => `<a href="${fileLink(file)}" download>${e(file.name)} ↓</a>`).join('') : `<p class="job-message">${e(error || 'Reading the list of files…')}</p>`;
+  return `<details class="job-files"${open ? ' open' : ''}><summary data-job-action="files" data-id="${e(job.id)}">Saved files (${count})</summary>${inside}</details>`;
+}
+// showFiles reads the files of a job whose list is open.
+async function showFiles(id) {
+  const job = state.jobs.find(each => each.id === id);
+  if (!job || job.files) return;
+  // Files that are read, or on their way, are not asked for again. A read that failed is.
+  const kept = read(job);
+  if (kept.at && !kept.error) return;
+  const reading = { at: job.updated_at };
+  filesOf.set(id, reading);
+  try { reading.files = (await api('/jobs/' + encodeURIComponent(id))).files; }
+  catch (err) { reading.error = err.message; }
+  renderJobs();
+}
 function renderJobs() {
   const jobs = state.jobs;
   const focused = document.activeElement?.closest('[data-job-action]');
@@ -254,18 +284,26 @@ function renderJobs() {
     const warning = job.status === 'needs_auth' || (!active && job.status !== 'complete');
     const date = when(job.created_at);
     const note = job.status === 'retry_wait' && job.retry_at ? `${job.message} Next try ${new Date(job.retry_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.` : job.message;
-    return `<article class="job"><div class="job-top"><img class="cover" src="${e(job.preview.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(job.preview.title)}</h2><p class="job-date">${e(job.preview.artist)} · ${e(date)}</p></div><span class="job-status ${warning ? 'warning' : ''}">${e(jobNames[job.status] || job.status)}</span></div><p class="job-message">${e(note)}</p><div class="job-footer"><small>${job.matched} / ${job.total} verified · FLAC</small>${active ? `<button class="secondary" data-job-action="cancel" data-id="${e(job.id)}">Cancel</button>` : warning ? `<button class="secondary" data-job-action="retry" data-id="${e(job.id)}">Retry</button>` : ''}</div>${job.files?.length ? `<details class="job-files"><summary>Saved files (${job.files.length})</summary>${job.files.map(file => `<a href="${fileLink(file)}" download>${e(file.name)} ↓</a>`).join('')}</details>` : ''}</article>`;
+    return `<article class="job"><div class="job-top"><img class="cover" src="${e(job.preview.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(job.preview.title)}</h2><p class="job-date">${e(job.preview.artist)} · ${e(date)}</p></div><span class="job-status ${warning ? 'warning' : ''}">${e(jobNames[job.status] || job.status)}</span></div><p class="job-message">${e(note)}</p><div class="job-footer"><small>${job.matched} / ${job.total} verified · FLAC</small>${active ? `<button class="secondary" data-job-action="cancel" data-id="${e(job.id)}">Cancel</button>` : warning ? `<button class="secondary" data-job-action="retry" data-id="${e(job.id)}">Retry</button>` : ''}</div>${filesList(job)}</article>`;
   }).join('');
   if (focusKey) [...document.querySelectorAll('[data-job-action]')].find(node => node.dataset.jobAction === focusKey[0] && node.dataset.id === focusKey[1])?.focus();
 }
+const listTag = { tag: '' }; // names the job list the page holds
 async function loadJobs() {
   try {
-    const jobs = await api('/jobs', undefined, 15000);
+    const first = !state.listed;
+    // An answer without a list: the Mac's list is still the one the page holds.
+    const jobs = await api('/jobs', undefined, 15000, listTag) ?? state.jobs;
     if (!Array.isArray(jobs)) return;
     const before = JSON.stringify(state.jobs); state.jobs = jobs; state.listed = true;
     // What the Mac lists, it has: there is nothing more to send for it.
     unpend(item => jobs.some(job => job.key === item.key));
-    if (before !== JSON.stringify(jobs) || !$('jobs').children.length) { renderJobs(); if (jobs.some(j => j.status === 'complete')) loadLibrary(); }
+    if (first || before !== JSON.stringify(jobs)) {
+      renderJobs();
+      // An open list of files follows its job.
+      for (const id of opened) showFiles(id);
+      if (jobs.some(j => j.status === 'complete')) loadLibrary();
+    }
     flush();
   } catch (err) { if (!$('jobs').children.length) $('jobs').replaceChildren(Object.assign(document.createElement('p'), { className: 'message', textContent: err.message })); }
 }
@@ -273,6 +311,12 @@ $('jobs').addEventListener('click', async event => {
   const button = event.target.closest('[data-job-action]'); if (!button) return;
   const action = button.dataset.jobAction;
   if (action === 'forget') { unpend(item => item.key === button.dataset.id); renderJobs(); return; }
+  if (action === 'files') {
+    // The page opens and closes the list itself, so that a list that is drawn again stays as the person left it.
+    event.preventDefault();
+    if (!opened.delete(button.dataset.id)) { opened.add(button.dataset.id); showFiles(button.dataset.id); }
+    renderJobs(); return;
+  }
   const job = state.jobs.find(j => j.id === button.dataset.id); if (!job) return;
   button.disabled = true;
   try {
