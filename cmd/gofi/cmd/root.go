@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/d-fi/GoFi/logger"
 	"github.com/rs/zerolog"
@@ -52,7 +53,7 @@ You can download tracks, albums, and playlists in different qualities.`,
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		ui.Error("%v", err)
+		ui.Error("%s", redact.Text(err.Error()))
 		os.Exit(exitCodeFor(err))
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/logger"
 	"github.com/go-resty/resty/v2"
 )
@@ -95,8 +96,19 @@ func newClient() *resty.Client {
 		SetRetryCount(3).
 		SetRetryWaitTime(2 * time.Second).
 		SetRetryMaxWaitTime(5 * time.Second).
-		SetPreRequestHook(addDeezerCredentials)
+		SetPreRequestHook(addDeezerCredentials).
+		SetLogger(libraryLog{}).
+		OnError(func(_ *resty.Request, err error) { redact.Error(err) })
 }
+
+// libraryLog takes what the HTTP library says about a call, such as each
+// failed try with the full address. It goes to the debug log, where links are
+// cut down; by itself the library would print it to the screen.
+type libraryLog struct{}
+
+func (libraryLog) Errorf(format string, v ...any) { logger.Debug(format, v...) }
+func (libraryLog) Warnf(format string, v ...any)  { logger.Debug(format, v...) }
+func (libraryLog) Debugf(format string, v ...any) { logger.Debug(format, v...) }
 
 // APIContext returns a context for one provider API call: it ends with
 // parent, or when the API time limit runs out, whichever comes first.

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/d-fi/GoFi/internal/failure"
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/d-fi/GoFi/types"
 	"github.com/vbauerster/mpb/v8"
@@ -143,7 +144,7 @@ func (r *run) fail(ctx context.Context, stopBatch context.CancelCauseFunc, label
 		if track.Outcome == outcomeNotFound {
 			ui.ErrorWithIcon("Not found on Deezer: %s", label)
 		} else {
-			ui.ErrorWithIcon("Failed: %s - %v", label, err)
+			ui.ErrorWithIcon("Failed: %s - %s", label, redact.Text(err.Error()))
 		}
 		return
 	}

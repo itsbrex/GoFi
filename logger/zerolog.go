@@ -1,9 +1,11 @@
 package logger
 
 import (
+	"fmt"
 	"os"
 	"strings"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
@@ -33,22 +35,21 @@ func SetLogLevel(level zerolog.Level) {
 	log.Logger = log.Logger.Level(level)
 }
 
-func Debug(msg string, args ...any) {
-	log.Debug().Msgf(msg, args...)
+// write formats one line and cuts its links down to what is safe to show: a
+// link can carry a session id or a signature. A level that is off formats
+// nothing.
+func write(event *zerolog.Event, msg string, args []any) {
+	if event.Enabled() {
+		event.Msg(redact.Text(fmt.Sprintf(msg, args...)))
+	}
 }
 
-func Info(msg string, args ...any) {
-	log.Info().Msgf(msg, args...)
-}
+func Debug(msg string, args ...any) { write(log.Debug(), msg, args) }
 
-func Warn(msg string, args ...any) {
-	log.Warn().Msgf(msg, args...)
-}
+func Info(msg string, args ...any) { write(log.Info(), msg, args) }
 
-func Error(msg string, args ...any) {
-	log.Error().Msgf(msg, args...)
-}
+func Warn(msg string, args ...any) { write(log.Warn(), msg, args) }
 
-func Fatal(msg string, args ...any) {
-	log.Fatal().Msgf(msg, args...)
-}
+func Error(msg string, args ...any) { write(log.Error(), msg, args) }
+
+func Fatal(msg string, args ...any) { write(log.Fatal(), msg, args) }

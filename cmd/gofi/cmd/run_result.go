@@ -13,6 +13,7 @@ import (
 	"github.com/d-fi/GoFi/api"
 	"github.com/d-fi/GoFi/download"
 	"github.com/d-fi/GoFi/internal/failure"
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/internal/safefile"
 	"github.com/d-fi/GoFi/types"
 )
@@ -103,6 +104,9 @@ func (r *run) setKind(kind string) {
 }
 
 func (r *run) record(track trackResult) {
+	// The result file is read and kept by other programs: no link in it shows
+	// a session id or a signature.
+	track.Message = redact.Text(track.Message)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.result.Tracks = append(r.result.Tracks, track)

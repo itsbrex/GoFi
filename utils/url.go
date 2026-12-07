@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/logger"
 )
 
@@ -35,7 +36,8 @@ func CheckURLFileSize(ctx context.Context, url string, timeout *time.Duration) (
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Debug("Error during HEAD request: %v", err)
-		return 0, err
+		// The link of an audio file is signed. It must not travel on in the error.
+		return 0, redact.Error(err)
 	}
 	defer resp.Body.Close()
 
