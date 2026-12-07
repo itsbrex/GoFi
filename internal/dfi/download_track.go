@@ -78,6 +78,11 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 	}
 
 	trackData, err := download.GetTrackDownloadUrl(ctx, track, quality)
+	var formatUnavailable *download.FormatUnavailable
+	if errors.As(err, &formatUnavailable) {
+		// Deezer has no file in this format: use the alternate-track / quality fallback below.
+		trackData, err = nil, nil
+	}
 	if err != nil {
 		var geoBlocked *download.GeoBlocked
 		if errors.As(err, &geoBlocked) && track.FALLBACK != nil {

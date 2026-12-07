@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/d-fi/GoFi/internal/livetest"
 	"github.com/d-fi/GoFi/request"
 	"github.com/d-fi/GoFi/types"
 	"github.com/stretchr/testify/assert"
@@ -18,20 +19,17 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	arl := os.Getenv("DEEZER_ARL")
-	if arl == "" {
-		os.Exit(0)
-	}
-
-	_, err := request.InitDeezerAPI(arl)
-	if err != nil {
-		panic("Failed to initialize Deezer API: " + err.Error())
+	if arl := livetest.DeezerARL(); arl != "" {
+		if _, err := request.InitDeezerAPI(arl); err != nil {
+			panic("Failed to initialize Deezer API: " + err.Error())
+		}
 	}
 
 	os.Exit(m.Run())
 }
 
 func TestGetUser(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetUser()
 	require.NoError(t, err)
 	assert.NotEmpty(t, response.BlogName)
@@ -41,6 +39,7 @@ func TestGetUser(t *testing.T) {
 }
 
 func TestGetTrackInfo(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetTrackInfo(SNG_ID)
 	require.NoError(t, err)
 	assert.Equal(t, SNG_ID, response.SNG_ID)
@@ -50,6 +49,7 @@ func TestGetTrackInfo(t *testing.T) {
 }
 
 func TestGetTrackInfoPublicApi(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetTrackInfoPublicApi(SNG_ID)
 	require.NoError(t, err)
 	assert.Equal(t, SNG_ID, strconv.Itoa(response.ID))
@@ -58,6 +58,7 @@ func TestGetTrackInfoPublicApi(t *testing.T) {
 }
 
 func TestGetLyrics(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetLyrics(SNG_ID)
 	require.NoError(t, err)
 	assert.NotNil(t, response.LYRICS_ID)
@@ -66,6 +67,7 @@ func TestGetLyrics(t *testing.T) {
 }
 
 func TestGetAlbumInfo(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetAlbumInfo(ALB_ID)
 	require.NoError(t, err)
 	assert.Equal(t, ALB_ID, response.ALB_ID)
@@ -74,6 +76,7 @@ func TestGetAlbumInfo(t *testing.T) {
 }
 
 func TestGetAlbumInfoPublicApi(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetAlbumInfoPublicApi(ALB_ID)
 	require.NoError(t, err)
 	assert.Equal(t, ALB_ID, strconv.Itoa(response.ID))
@@ -82,6 +85,7 @@ func TestGetAlbumInfoPublicApi(t *testing.T) {
 }
 
 func TestGetAlbumTracks(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetAlbumTracks(ALB_ID)
 	require.NoError(t, err)
 	assert.Equal(t, 14, response.Count)
@@ -89,6 +93,7 @@ func TestGetAlbumTracks(t *testing.T) {
 }
 
 func TestGetPlaylistInfo(t *testing.T) {
+	livetest.RequireDeezer(t)
 	PLAYLIST_ID := "4523119944"
 	response, err := GetPlaylistInfo(PLAYLIST_ID)
 	require.NoError(t, err)
@@ -98,6 +103,7 @@ func TestGetPlaylistInfo(t *testing.T) {
 }
 
 func TestGetPlaylistTracks(t *testing.T) {
+	livetest.RequireDeezer(t)
 	PLAYLIST_ID := "4523119944"
 	response, err := GetPlaylistTracks(PLAYLIST_ID)
 	require.NoError(t, err)
@@ -106,6 +112,7 @@ func TestGetPlaylistTracks(t *testing.T) {
 }
 
 func TestGetArtistInfo(t *testing.T) {
+	livetest.RequireDeezer(t)
 	ART_ID := "13"
 	response, err := GetArtistInfo(ART_ID)
 	require.NoError(t, err)
@@ -114,6 +121,7 @@ func TestGetArtistInfo(t *testing.T) {
 }
 
 func TestGetDiscography(t *testing.T) {
+	livetest.RequireDeezer(t)
 	ART_ID := "13"
 	response, err := GetDiscography(ART_ID, 10)
 	require.NoError(t, err)
@@ -122,6 +130,7 @@ func TestGetDiscography(t *testing.T) {
 }
 
 func TestGetProfile(t *testing.T) {
+	livetest.RequireDeezer(t)
 	USER_ID := "2064440442"
 	response, err := GetProfile(USER_ID)
 	require.NoError(t, err)
@@ -130,6 +139,7 @@ func TestGetProfile(t *testing.T) {
 }
 
 func TestSearchAlternative(t *testing.T) {
+	livetest.RequireDeezer(t)
 	ARTIST := "Eminem"
 	TRACK := "The Real Slim Shady"
 	response, err := SearchAlternative(ARTIST, TRACK, 10)
@@ -139,6 +149,7 @@ func TestSearchAlternative(t *testing.T) {
 }
 
 func TestSearchMusic(t *testing.T) {
+	livetest.RequireDeezer(t)
 	QUERY := "Eminem"
 	response, err := SearchMusic(QUERY, 1, "TRACK", "ALBUM", "ARTIST")
 	require.NoError(t, err)
@@ -149,6 +160,7 @@ func TestSearchMusic(t *testing.T) {
 }
 
 func TestGetChannelList(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetChannelList()
 	require.NoError(t, err)
 	assert.Positive(t, response.Count)
@@ -156,6 +168,7 @@ func TestGetChannelList(t *testing.T) {
 }
 
 func TestGetShowInfo(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetShowInfo("338532", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, "201952", response.Data.LabelID)
@@ -164,6 +177,7 @@ func TestGetShowInfo(t *testing.T) {
 }
 
 func TestGetPlaylistChannel(t *testing.T) {
+	livetest.RequireDeezer(t)
 	response, err := GetPlaylistChannel("channels/dance")
 	require.NoError(t, err)
 	assert.NotEmpty(t, response.Title)

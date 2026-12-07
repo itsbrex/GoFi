@@ -3,18 +3,15 @@ package download
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/d-fi/GoFi/api"
 	"github.com/d-fi/GoFi/decrypt"
 	"github.com/d-fi/GoFi/logger"
 	"github.com/d-fi/GoFi/metadata"
-	"github.com/d-fi/GoFi/request"
 	"github.com/d-fi/GoFi/utils"
 )
 
@@ -27,53 +24,62 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		return "", fmt.Errorf("failed to fetch track info: %v", err)
 	}
 
-	// Determine the file extension based on the quality
-	var ext string
-	if options.Quality == 9 {
-		ext = "flac"
-	} else {
-		ext = "mp3"
-	}
-
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	trackData, err := GetTrackDownloadUrl(ctx, track, options.Quality)
+	// Deezer may only have lower qualities for a track; the extension must follow
+	// the quality that actually resolved, not the one requested.
+	trackData, quality, err := GetTrackDownloadUrlWithFallback(ctx, track, options.Quality)
 	if err != nil || trackData == nil {
 		logger.Debug("Failed to retrieve downloadable URL: %v", err)
 		return "", fmt.Errorf("failed to retrieve downloadable URL: %v", err)
 	}
 	logger.Debug("Download URL retrieved: %s", trackData.TrackUrl)
 
-	savedPath := options.SavePath
-	if savedPath == "" {
-		// Sanitize the track title to ensure it's safe for file systems
+	ext := "mp3"
+	if quality == 9 {
+		ext = "flac"
+	}
+
+	var savedPath string
+	if options.SavePath != "" {
+		// Use the exact path provided by the caller.
+		savedPath = options.SavePath
+	} else if options.Filename != "" {
+		// Use the provided filename within the save directory.
+		savedPath = filepath.Join(options.SaveToDir, fmt.Sprintf("%s.%s", options.Filename, ext))
+	} else {
+		// Fall back to the default naming scheme
 		safeTitle := utils.SanitizeFileName(track.SNG_TITLE)
 		savedPath = filepath.Join(options.SaveToDir, fmt.Sprintf("%s-%s.%s", safeTitle, track.SNG_ID, ext))
 	}
 	logger.Debug("Saving track as: %s", savedPath)
 
-	// Create directory for saving the track if it does not exist
+	// Create the destination directory (supports nested SavePath and disc layouts).
 	if err := os.MkdirAll(filepath.Dir(savedPath), 0755); err != nil {
 		logger.Debug("Failed to create directory: %v", err)
 		return "", fmt.Errorf("failed to create directory: %v", err)
 	}
-	logger.Debug("Directory created or already exists: %s", filepath.Dir(savedPath))
 
-	// If the file exists, update its timestamp and return the path
-	if _, err := os.Stat(savedPath); err == nil {
-		if metadata.ShouldSaveCoverFile(metadata.CoverMode(options.CoverMode)) {
-			if _, err := metadata.SaveAlbumCoverFile(filepath.Dir(savedPath), options.CoverName, track.ALB_PICTURE, options.CoverSize); err != nil {
-				logger.Debug("Failed to save album cover file: %v", err)
-				return "", fmt.Errorf("failed to save album cover file: %v", err)
-			}
-		}
-		if err := os.Chtimes(savedPath, time.Now(), time.Now()); err != nil {
-			logger.Debug("Failed to update file timestamps: %v", err)
-			return "", fmt.Errorf("failed to update file timestamps: %v", err)
-		}
-		logger.Debug("File already exists, updated timestamp: %s", savedPath)
+	// Check if the file exists with this name or with the ID-based name.
+	// Use Lstat to detect files, symlinks, and aliases without following symlinks,
+	// and skip the download without renaming or touching timestamps.
+	if _, err := os.Lstat(savedPath); err == nil {
+		// File exists with the specified name (regular file, symlink, or alias)
+		logger.Debug("File already exists (skipping download): %s", savedPath)
 		return savedPath, nil
+	}
+
+	// Also check if the file exists with the default ID-based naming scheme
+	// if we're using a custom filename, to avoid duplicates
+	if options.Filename != "" {
+		safeTitle := utils.SanitizeFileName(track.SNG_TITLE)
+		defaultPath := filepath.Join(options.SaveToDir, fmt.Sprintf("%s-%s.%s", safeTitle, track.SNG_ID, ext))
+		if _, err := os.Lstat(defaultPath); err == nil {
+			// File exists with default name - skip download
+			logger.Debug("File already exists with default name (skipping download): %s", defaultPath)
+			return defaultPath, nil
+		}
 	}
 
 	// Open the destination file
@@ -82,67 +88,20 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		logger.Debug("Failed to create file: %v", err)
 		return "", fmt.Errorf("failed to create file: %v", err)
 	}
+	complete := false
 	defer func() {
 		out.Close()
-		if err != nil {
+		if !complete {
 			logger.Debug("Removing incomplete file: %s", savedPath)
 			_ = os.Remove(savedPath)
 		}
 	}()
 
-	// Download the track from the generated URL with progress tracking
-	resp, err := request.Client.R().
-		SetContext(ctx).
-		SetDoNotParseResponse(true). // Do not parse the response to handle the stream manually
-		Get(trackData.TrackUrl)
-
-	if err != nil {
-		logger.Debug("Failed to download track: %v", err)
-		return "", fmt.Errorf("failed to download track: %v", err)
+	if err := downloadAudio(ctx, trackData, out, options.OnProgress); err != nil {
+		return "", err
 	}
-	defer resp.RawBody().Close()
-
-	logger.Debug("Track download started")
-
-	// Get the total size of the file from the response headers
-	contentLength := resp.RawResponse.ContentLength
-
-	// Track download progress
-	buffer := make([]byte, 32*1024) // 32 KB buffer size
-	var totalBytesRead int64
-
-	for {
-		n, readErr := resp.RawBody().Read(buffer)
-		if n > 0 {
-			_, writeErr := out.Write(buffer[:n])
-			if writeErr != nil {
-				logger.Debug("Failed to write to file: %v", writeErr)
-				return "", fmt.Errorf("failed to write to file: %v", writeErr)
-			}
-
-			totalBytesRead += int64(n)
-
-			// Call the progress callback if provided
-			if options.OnProgress != nil && contentLength > 0 {
-				progress := float64(totalBytesRead) / float64(contentLength) * 100
-				options.OnProgress(progress, totalBytesRead, contentLength)
-			}
-		}
-
-		if readErr == io.EOF {
-			break
-		}
-
-		if readErr != nil {
-			if ctx.Err() != nil {
-				logger.Debug("Download interrupted, removing incomplete file: %s", savedPath)
-				_ = os.Remove(savedPath)
-				return "", fmt.Errorf("download interrupted: %w", ctx.Err())
-			}
-			logger.Debug("Failed during download: %v", readErr)
-			_ = os.Remove(savedPath)
-			return "", fmt.Errorf("failed during download: %v", readErr)
-		}
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("failed to close downloaded file: %w", err)
 	}
 
 	logger.Debug("Track downloaded successfully")
@@ -183,6 +142,7 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		}
 	}
 	logger.Debug("Track saved with metadata to: %s", savedPath)
+	complete = true
 
 	return savedPath, nil
 }

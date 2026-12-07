@@ -20,7 +20,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          python3 -m unittest discover -s scripts -p 'test_check_hygiene.py'
+          python3 -m unittest discover -s scripts -p 'test_*.py'
           python3 scripts/check_hygiene.py
           if [ -n "$BASE_SHA" ]; then
             python3 scripts/check_hygiene.py --range "$BASE_SHA..HEAD"
@@ -50,7 +50,11 @@ jobs:
         with:
           args: --timeout=5m
 
+      - name: Run tests offline
+        run: python3 scripts/offline_guard.py -- go test ./...
+
       - name: Run tests
         env:
           DEEZER_ARL: ${{ secrets.DEEZER_ARL }}
+          GOFI_LIVE_TESTS: "1"
         run: go test -race -cover ./...

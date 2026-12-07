@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -30,6 +31,43 @@ type GeoBlocked struct {
 
 func (e *GeoBlocked) Error() string {
 	return fmt.Sprintf("This track is not available in your country (%s)", e.Country)
+}
+
+// FormatUnavailable error for when Deezer has no file in the requested format for a track
+// (for example a release that only exists as MP3). The media API answers with an empty
+// media list rather than an error code.
+type FormatUnavailable struct {
+	Format string
+}
+
+func (e *FormatUnavailable) Error() string {
+	return fmt.Sprintf("Deezer has no %s file for this track", e.Format)
+}
+
+// formatName maps a quality level (1, 3, 9) to Deezer's media format name.
+func formatName(quality int) (string, error) {
+	switch quality {
+	case 9:
+		return "FLAC", nil
+	case 3:
+		return "MP3_320", nil
+	case 1:
+		return "MP3_128", nil
+	default:
+		return "", fmt.Errorf("unknown quality %d", quality)
+	}
+}
+
+// lowerQuality returns the next quality to try when the requested one is not obtainable.
+func lowerQuality(quality int) (int, bool) {
+	switch quality {
+	case 9:
+		return 3, true
+	case 3:
+		return 1, true
+	default:
+		return 0, false
+	}
 }
 
 var userData *UserData
@@ -184,31 +222,25 @@ func GetTrackUrlFromServer(ctx context.Context, trackToken, format string) (stri
 		}
 	}
 
-	logger.Debug("No valid track URL found in the response.")
-	return "", nil
+	logger.Debug("No %s media in the get_url response; Deezer does not have this format for the track.", format)
+	return "", &FormatUnavailable{Format: format}
 }
 
 // GetTrackDownloadUrl retrieves the download URL of a track based on quality.
 func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int) (*TrackDownloadUrl, error) {
-	var formatName string
-	switch quality {
-	case 9:
-		formatName = "FLAC"
-	case 3:
-		formatName = "MP3_320"
-	case 1:
-		formatName = "MP3_128"
-	default:
+	format, err := formatName(quality)
+	if err != nil {
 		logger.Debug("Unknown quality specified: %d", quality)
-		return nil, fmt.Errorf("unknown quality %d", quality)
+		return nil, err
 	}
 
-	logger.Debug("Attempting to get track download URL for format: %s", formatName)
+	logger.Debug("Attempting to get track download URL for format: %s", format)
 	var wrongLicense *WrongLicense
 	var geoBlocked *GeoBlocked
+	var primaryErr error
 
 	// Attempt to get the URL with the official API.
-	url, err := GetTrackUrlFromServer(ctx, track.TRACK_TOKEN, formatName)
+	url, err := GetTrackUrlFromServer(ctx, track.TRACK_TOKEN, format)
 	if err == nil && url != "" {
 		fileSize, err := utils.CheckURLFileSize(ctx, url, nil)
 		if err == nil && fileSize > 0 {
@@ -220,12 +252,17 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 			}, nil
 		}
 		logger.Debug("Failed to verify track URL or file size: %v", err)
+		primaryErr = fmt.Errorf("media URL did not verify: %v", err)
 	} else if err != nil {
-		if wl, ok := err.(*WrongLicense); ok {
-			wrongLicense = wl
-		} else if gb, ok := err.(*GeoBlocked); ok {
-			geoBlocked = gb
-		} else {
+		switch typed := err.(type) {
+		case *WrongLicense:
+			wrongLicense = typed
+		case *GeoBlocked:
+			geoBlocked = typed
+		case *FormatUnavailable:
+			// Deezer itself has no file in this format, so the legacy CDN cannot have one either.
+			return nil, err
+		default:
 			logger.Debug("Error while fetching track URL: %v", err)
 			return nil, err
 		}
@@ -236,6 +273,34 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 		return nil, err
 	}
 	logger.Debug("Falling back to old method for track URL.")
+	legacy, legacyErr := legacyTrackDownloadUrl(ctx, track, quality)
+	if legacyErr == nil {
+		return legacy, nil
+	}
+
+	// The legacy e-cdns-proxy hosts no longer resolve, so their failure is noise;
+	// surface whatever stopped the official media API instead.
+	logger.Debug("Legacy CDN fallback failed: %v", legacyErr)
+	switch {
+	case wrongLicense != nil:
+		logger.Debug("Track URL fetch failed due to license restrictions: %v", wrongLicense)
+		return nil, wrongLicense
+	case geoBlocked != nil:
+		logger.Debug("Track URL fetch failed due to geo-blocking: %v", geoBlocked)
+		return nil, geoBlocked
+	case primaryErr != nil:
+		return nil, primaryErr
+	}
+	return nil, legacyErr
+}
+
+// legacyTrackDownloadUrl builds the pre-media-API CDN URL and verifies it with a HEAD request.
+func legacyTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int) (*TrackDownloadUrl, error) {
+	// Check if MD5_ORIGIN is empty (usually means authentication failed)
+	if len(track.MD5_ORIGIN) == 0 {
+		return nil, fmt.Errorf("track data incomplete - MD5_ORIGIN is empty. This usually means the Deezer ARL token is invalid or expired. Please run 'gofi auth deezer' to refresh your authentication")
+	}
+
 	filename := decrypt.GetSongFileName(&decrypt.TrackType{
 		MD5_ORIGIN:    track.MD5_ORIGIN,
 		SNG_ID:        track.SNG_ID,
@@ -243,24 +308,40 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 	}, quality)
 	fallbackURL := fmt.Sprintf("https://e-cdns-proxy-%s.dzcdn.net/mobile/1/%s", string(track.MD5_ORIGIN[0]), filename)
 	fileSize, err := utils.CheckURLFileSize(ctx, fallbackURL, nil)
-	if err == nil && fileSize > 0 {
-		logger.Debug("Fallback URL obtained and verified successfully. File size: %d bytes", fileSize)
-		return &TrackDownloadUrl{
-			TrackUrl:    fallbackURL,
-			IsEncrypted: strings.Contains(fallbackURL, "/mobile/") || strings.Contains(fallbackURL, "/media/"),
-			FileSize:    fileSize,
-		}, nil
+	if err != nil {
+		return nil, err
 	}
+	if fileSize == 0 {
+		return nil, fmt.Errorf("legacy CDN reported an empty file")
+	}
+	logger.Debug("Fallback URL obtained and verified successfully. File size: %d bytes", fileSize)
+	return &TrackDownloadUrl{
+		TrackUrl:    fallbackURL,
+		IsEncrypted: strings.Contains(fallbackURL, "/mobile/") || strings.Contains(fallbackURL, "/media/"),
+		FileSize:    fileSize,
+	}, nil
+}
 
-	if wrongLicense != nil {
-		logger.Debug("Track URL fetch failed due to license restrictions: %v", wrongLicense)
-		return nil, wrongLicense
+// GetTrackDownloadUrlWithFallback resolves a download URL, stepping down 9 → 3 → 1 when
+// Deezer has no file in the requested format or the account's license excludes it.
+// It returns the quality that actually resolved so callers can pick the right extension.
+func GetTrackDownloadUrlWithFallback(ctx context.Context, track types.TrackType, quality int) (*TrackDownloadUrl, int, error) {
+	for {
+		trackData, err := GetTrackDownloadUrl(ctx, track, quality)
+		if err == nil {
+			return trackData, quality, nil
+		}
+		var unavailable *FormatUnavailable
+		var wrongLicense *WrongLicense
+		if !errors.As(err, &unavailable) && !errors.As(err, &wrongLicense) {
+			return nil, quality, err
+		}
+		lower, ok := lowerQuality(quality)
+		if !ok {
+			return nil, quality, err
+		}
+		lowerName, _ := formatName(lower)
+		logger.Warn("%v; falling back to %s for %s - %s", err, lowerName, track.ART_NAME, track.SNG_TITLE)
+		quality = lower
 	}
-	if geoBlocked != nil {
-		logger.Debug("Track URL fetch failed due to geo-blocking: %v", geoBlocked)
-		return nil, geoBlocked
-	}
-
-	logger.Debug("Failed to obtain track URL: %v", err)
-	return nil, err
 }

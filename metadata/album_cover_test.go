@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/d-fi/GoFi/internal/livetest"
 	"github.com/d-fi/GoFi/request"
 	"github.com/go-resty/resty/v2"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -15,6 +16,8 @@ import (
 const ALB_PICTURE = "2e018122cb56986277102d2041a592c8" // Discovery by Daft Punk
 
 func TestDownloadAlbumCover(t *testing.T) {
+	livetest.Require(t)
+
 	// Test valid cover sizes
 	coverSizes := []int{56, 250, 500, 1000, 1200, 1400, 1500, 1800}
 	for _, size := range coverSizes {
@@ -23,7 +26,9 @@ func TestDownloadAlbumCover(t *testing.T) {
 		assert.NotNil(t, cover)
 		assert.NotEmpty(t, cover)
 	}
+}
 
+func TestDownloadAlbumCoverRejectsBadInput(t *testing.T) {
 	// Test invalid cover sizes
 	_, err := DownloadAlbumCover(ALB_PICTURE, 2000)
 	require.Error(t, err)
