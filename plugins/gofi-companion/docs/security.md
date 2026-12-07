@@ -9,7 +9,7 @@ outside the SDK's declared Zod 3 range. This is an open dependency risk, not a
 clean audit. Recheck a compatible SDK update before registry publication.
 
 The advisory concerns resource exhaustion during collection validation. This
-plugin registers only its nine bundled tools and a fixed local manual. It
+plugin registers only its eleven bundled tools and a fixed local manual. It
 does not accept caller-supplied manuals or arbitrary shell templates. Tool inputs
 are checked with AJV; code length, process output and execution time are bounded.
 Those limits reduce exposure but do not fix the dependency or claim that an
@@ -30,6 +30,15 @@ ever stopped when the process list shows it belongs to that job.
 configured on the Mac (the profile's track and playlist folders and
 `output_roots`), after resolving links. The optional relay folder can only ask
 for one download of an allow-listed music link; see [mobile](mobile.md).
+
+The relay folder is synced from other devices, so its content is not trusted.
+Its four folders must be plain folders, and only plain files in the inbox are
+read: a link is never followed and a folder is never moved. A rejected file is
+stored under a name the Mac makes, unless its name is already a lowercase
+request ID. A check and the use that follows it are two steps, so a link that
+is swapped in between them is not caught; whoever can do that can already
+write into the owner's private synced folder. A fault of the relay folder is
+reported in the `pump` answer and never stops direct requests.
 
 Native dependency installation is restricted to `isolated-vm@6.0.2` by the
 source package's `allowScripts` policy on npm versions supporting that field.

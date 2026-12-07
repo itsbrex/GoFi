@@ -101,6 +101,25 @@ class OutcomeTable(Fixture):
                                verifier=lambda p: {"path": str(p), "status": "corrupt_audio"})
         self.assertEqual((report["outcome"]["state"], code), ("needs_review", 21))
 
+    def test_files_that_no_decoder_could_check_say_so(self):
+        # A Mac without the flac program reads the files but cannot decode them.
+        unchecked = lambda p: {"path": str(p), "status": "metadata_verified", "decoder_test": "unavailable"}
+        report, code = self.go(TRACK, self.gofi(0, [self.track("downloaded")]), verifier=unchecked)
+        self.assertEqual((report["outcome"], code), ({"state": "needs_review", "reason": "decoder_missing"}, 21))
+        # One broken file beside it is still a failed check, not a missing tool.
+        answers = iter([unchecked, lambda p: {"path": str(p), "status": "corrupt_audio", "decoder_test": "failed"}])
+        report, _ = self.go(PLAYLIST, self.gofi(0, [self.track("downloaded"), self.track("downloaded", name="b.flac")]),
+                            verifier=lambda p: next(answers)(p))
+        self.assertEqual(report["outcome"], {"state": "needs_review", "reason": "verification_failed"})
+        # Files that were read but not decoded for another reason are not passed off as a missing tool.
+        report, _ = self.go(TRACK, self.gofi(0, [self.track("downloaded")]),
+                            verifier=lambda p: {"path": str(p), "status": "metadata_verified", "decoder_test": "not_run"})
+        self.assertEqual(report["outcome"], {"state": "needs_review", "reason": "verification_failed"})
+        # A track whose file was never named is a failed check, whatever the decoder.
+        report, _ = self.go(PLAYLIST, self.gofi(0, [self.track("downloaded"), self.track("downloaded", name="b.flac", path="")]),
+                            verifier=unchecked)
+        self.assertEqual(report["outcome"], {"state": "needs_review", "reason": "verification_failed"})
+
     def test_fallback_format_is_never_verified(self):
         report, _ = self.go(TRACK, self.gofi(0, [self.track("format_fallback", name="a.mp3")]))
         self.assertEqual(report["outcome"], {"state": "needs_review", "reason": "quality_fallback"})

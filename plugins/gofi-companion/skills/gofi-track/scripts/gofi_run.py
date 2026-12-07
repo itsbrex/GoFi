@@ -239,6 +239,11 @@ def result_outcome(kind, code, document, files):
         return {"state": "needs_review", "reason": "quality_fallback"}
     if any(f["status"] == "not_verified" for f in files):
         return {"state": "interrupted", "reason": "budget_exhausted"}
+    # Every file was read and nothing is wrong with it, but this Mac has no
+    # decoder to play it through: a missing tool, not a failed check.
+    undecoded = [f for f in files if f["status"] == "metadata_verified" and f.get("decoder_test") == "unavailable"]
+    if undecoded and len(files) == len(tracks) and all(f["status"] == "verified" or f in undecoded for f in files):
+        return {"state": "needs_review", "reason": "decoder_missing"}
     if len(files) != len(tracks) or any(f["status"] != "verified" for f in files):
         return {"state": "needs_review", "reason": "verification_failed"}
     return {"state": "verified" if any(t["outcome"] == "downloaded" for t in tracks) else "verified_existing"}

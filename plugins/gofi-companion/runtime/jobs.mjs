@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { root, isUuid, iso, exists, privateEnv, hostId, legacyHostId, readJson, atomicJson,
   sourceKind, normalizedSource, providersOf, allowedOutput } from './core.mjs';
-import { drainInbox, mirrorOpen } from './relay.mjs';
+import { drainInbox, mirrorOpen, reopen } from './relay.mjs';
 
 const exec = promisify(execFile);
 export const QUEUE_CAP = 10;
@@ -239,6 +239,7 @@ export async function startDownload(c, args, deps = realDeps) {
 // Resume a kept or waiting job on request. Same request_id, nothing entered again.
 export async function jobRetry(c, args, deps = realDeps) {
   await pump(c, deps); // Liveness first: a dead worker's job becomes retryable here.
+  let held = 0;
   await withStateLock(c, async () => {
     const receipt = await readReceipt(c, args.job_id).catch(() => undefined);
     const request = receipt && await readJson(paths(c).request(args.job_id)).catch(() => undefined);
@@ -249,10 +250,13 @@ export async function jobRetry(c, args, deps = realDeps) {
     const now = deps.now();
     if (receipt.last_retry_at && now - Date.parse(receipt.last_retry_at) < RETRY_GAP_MS) throw new Error('A retry for this job was requested less than a minute ago. Read job_status, then try again');
     // A person asked: let the next try go now instead of at the gate's time.
+    // A time the provider itself named is different: nobody opens that gate early.
     const gates = await readGates(c);
     let changed = false;
     for (const provider of providersOf(request.url)) {
       if (!gates[provider]) continue;
+      const deadline = Date.parse(gates[provider].deadline_at) || 0;
+      if (deadline > now) { held = Math.max(held, deadline); continue; }
       gates[provider] = { ...gates[provider], next_at: iso(now), deadline_at: undefined };
       changed = true;
     }
@@ -260,8 +264,11 @@ export async function jobRetry(c, args, deps = realDeps) {
     const { retry, needs_auth, reason, finished_at, interrupted_at, retry_since, ...kept } = receipt;
     await mark(c, receipt.job_id);
     await writeReceipt(c, { ...kept, status: 'queued', last_retry_at: iso(now), retries: (receipt.retries || 0) + 1 });
+    // A relay job is open again: the phone is told how this try ends.
+    if (request.via === 'relay') await reopen(c, receipt.job_id);
   });
   await pump(c, deps);
+  if (held) return view(c, args.job_id, { resumed: true, held_until: iso(held), next: `The provider asked for a pause until ${iso(held)}; the job waits for it. Poll job_status` });
   return view(c, args.job_id, { resumed: true, next: 'Poll job_status' });
 }
 
@@ -308,7 +315,16 @@ async function pumpOnce(c, deps, write, silent) {
   const p = paths(c);
   const now = deps.now();
   const report = { accepted: 0, started: null, busy: false };
-  if (c.relay) report.accepted = await drainInbox(c, deps, need, (id, kind, request) => accept(c, id, kind, request, deps), id => view(c, id));
+  // What is wrong with the relay folder is said in the report. It never stops the queue.
+  const relayed = ({ problem, unread }) => {
+    if (unread) report.relay_unread = unread;
+    if (problem) report.relay_problem ||= problem;
+  };
+  if (c.relay) {
+    const drained = await drainInbox(c, deps, need, (id, kind, request) => accept(c, id, kind, request, deps), id => view(c, id));
+    report.accepted = drained.accepted;
+    relayed(drained);
+  }
 
   // 1. Liveness: a lock whose worker is gone is released; its job is kept, never replayed.
   let owner = await readFile(p.lock, 'utf8').catch(() => null);
@@ -388,7 +404,7 @@ async function pumpOnce(c, deps, write, silent) {
     if (await startWorker(c, job, deps)) { report.started = job.id; if (deps.inline) report.inline = job.id; }
     report.busy = true;
   }
-  if (c.relay) await mirrorOpen(c, deps, need, id => view(c, id));
+  if (c.relay) relayed(await mirrorOpen(c, deps, need, id => view(c, id)));
   return report;
 }
 
