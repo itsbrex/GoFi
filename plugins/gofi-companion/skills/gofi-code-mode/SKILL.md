@@ -35,8 +35,17 @@ Use `gofi.jobs_list({source: url})` to recover IDs after a lost response.
 Poll briefly, then
 wait between checks. Never replay a start on a timeout. `needs_review` requires
 artifact/collection review, not a blind retry. A `verified` track still needs
-recording identity checked; playlists always need source reconciliation. Do not
-remove an interrupted job's lock until its receipt and worker state are reviewed.
+recording identity checked. `verified_existing` means every requested file was
+already present and verifies.
+
+One download runs at a time. `queued` means the request is kept behind another
+job. A reply with `duplicate_of` names the job already handling that link; read
+that job. `retry_wait` and `needs_auth` are kept and continue by themselves,
+after the wait or once sign-in works again: never start a new request for them.
+`interrupted` is kept too; resume it with `gofi.job_retry({job_id})`, at most
+once a minute. `failed` names a permanent cause. `gofi.pump({})` runs one
+maintenance step and starts nothing that is not queued or due. Never remove
+lock files by hand. Full state table: `docs/mobile.md`.
 
 The MCP server needs `npm ci` in its actual installed plugin directory using Node
 22 or 24, then reconnection. Dependency installs are normal local setup work;

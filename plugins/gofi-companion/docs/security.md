@@ -20,8 +20,16 @@ The CLI transport carries arguments in one quoted JSON envelope. It returns
 explicit `ok/result/error` fields because UTCP's CLI protocol does not reject
 all subprocess failures. The wrappers translate those into tool/CLI errors.
 Raw authentication output is withheld. Job requests omit URL queries/fragments,
-and receipts use private file modes. Jobs serialize through an exclusive lock;
-interrupted work is reviewed before replay.
+and receipts use private file modes. Jobs run one at a time behind an exclusive
+lock; further requests wait in a queue of at most 10. A worker that died is
+noticed by its process, its command line and its heartbeat. Its job is kept as
+`interrupted`, and nothing replays it without `job_retry`. A process is only
+ever stopped when the process list shows it belongs to that job.
+
+`download_start` accepts an output folder only inside the music folders
+configured on the Mac (the profile's track and playlist folders and
+`output_roots`), after resolving links. The optional relay folder can only ask
+for one download of an allow-listed music link; see [mobile](mobile.md).
 
 Native dependency installation is restricted to `isolated-vm@6.0.2` by the
 source package's `allowScripts` policy on npm versions supporting that field.

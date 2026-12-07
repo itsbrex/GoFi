@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, chmod, rm, readFile, access, rename } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, chmod, rm, readFile, access, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,10 @@ import { openTransport } from '../runtime/connection.mjs';
 
 const exec = promisify(execFile);
 const fixture = await mkdtemp(join(tmpdir(), 'gofi-test spaces-'));
+// Nothing here reads or writes the real home folder.
+process.env.HOME = fixture;
+await mkdir(join(fixture, '.config/gofi-companion'), { recursive: true });
+await writeFile(join(fixture, '.config/gofi-companion/profile.json'), JSON.stringify({ track_output: join(fixture, 'Tracks'), playlist_output: join(fixture, 'Playlist'), output_roots: [join(fixture, 'out')] }));
 process.env.GOFI_REPO = fixture;
 process.env.GOFI_COMPANION_STATE_DIR = join(fixture, 'state');
 process.env.GOFI_PYTHON = join(fixture, 'fake-python');
@@ -33,7 +37,7 @@ for (const transport of ['cli', 'mcp']) {
   test(`${transport} transport discovery, typed code chains and failures`, async () => {
     const client = await engine(transport);
     try {
-      assert((await client.getTools()).some(t => t.name === 'gofi.jobs_list'));
+      for (const name of ['gofi.jobs_list', 'gofi.job_retry', 'gofi.pump']) assert((await client.getTools()).some(t => t.name === name), name);
       assert.match(await client.getAllToolsTypeScriptInterfaces(), /download_start/);
       assert.equal((await client.callTool('gofi.version', {})).text, 'gofi fixture-1');
       const result = await client.callToolChain('return await gofi.version({});', 10000, 128);
@@ -60,20 +64,26 @@ test('CLI provider preserves malicious input as data before rejecting it', async
   } finally { await client.close(); }
 });
 
-test('long downloads return jobs, serialize starts and retain review status', async () => {
+test('long downloads return jobs, queue a second start and retain review status', async () => {
   const job = await invoke('download_start', { url: 'https://open.spotify.com/playlist/fixture?tracking=private#fragment', output: join(fixture, 'out') });
   assert.equal(job.status, 'running');
   const saved = JSON.parse(await readFile(join(process.env.GOFI_COMPANION_STATE_DIR, 'jobs', job.job_id, 'request.json')));
   assert.equal(saved.url, 'https://open.spotify.com/playlist/fixture');
-  await assert.rejects(invoke('download_start', { url: 'https://open.spotify.com/track/fixture' }), /active or interrupted/);
+  // One worker at a time: a second request is kept as queued, not refused.
+  const second = await invoke('download_start', { url: 'https://open.spotify.com/track/fixture' });
+  assert.equal(second.status, 'queued');
+  await assert.rejects(invoke('download_start', { url: 'https://open.spotify.com/track/other', output: '/tmp' }), /inside a configured GoFi music folder/);
   let state;
-  for (let i = 0; i < 100; i++) {
-    state = await invoke('job_status', { job_id: job.job_id });
-    if (state.status !== 'running') break;
-    await delay(50);
+  for (const id of [job.job_id, second.job_id]) {
+    for (let i = 0; i < 100; i++) {
+      state = await invoke('job_status', { job_id: id });
+      if (!['running', 'queued'].includes(state.status)) break;
+      await delay(50);
+    }
+    assert.equal(state.status, 'needs_review');
+    assert.equal(state.result.collection_complete, false);
   }
-  assert.equal(state.status, 'needs_review');
-  assert.equal(state.result.collection_complete, false);
+  for (let i = 0; i < 100 && await access(join(process.env.GOFI_COMPANION_STATE_DIR, 'download.lock')).then(() => true, () => false); i++) await delay(50);
   await assert.rejects(access(join(process.env.GOFI_COMPANION_STATE_DIR,'download.lock')));
   await assert.rejects(invoke('job_status', { job_id: '../credentials' }), /Invalid/);
 });
@@ -125,6 +135,11 @@ test('lost responses and reconnects reuse one request without another worker', a
   assert.deepEqual(recovered.jobs.map(job => job.job_id), [first.job_id]);
   const resumed = await exec(process.execPath, [join(root, 'runtime/cli.mjs'), 'resume', first.job_id], { env: { ...process.env, GOFI_UTCP_TRANSPORT: 'cli' } });
   assert.equal(JSON.parse(resumed.stdout).job_id, first.job_id);
+  // The launch agent's entry point and the one-tap retry, through the real CLI.
+  const pumped = await exec(process.execPath, [join(root, 'runtime/cli.mjs'), 'pump'], { env: { ...process.env, GOFI_UTCP_TRANSPORT: 'cli' } });
+  assert.deepEqual(JSON.parse(pumped.stdout), { accepted: 0, started: null, busy: false });
+  const unknown = await exec(process.execPath, [join(root, 'runtime/cli.mjs'), 'retry', randomUUID()], { env: { ...process.env, GOFI_UTCP_TRANSPORT: 'cli' } }).catch(e => e);
+  assert.equal(JSON.parse(unknown.stdout).error, 'Unknown job. Use jobs_list to find recent job IDs.');
   const afterCount = (await readFile(join(fixture, 'worker-starts'), 'utf8')).split('\n').filter(Boolean).length;
   assert.equal(afterCount - before, 1);
 });

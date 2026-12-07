@@ -158,9 +158,15 @@ class OutcomeTable(Fixture):
         self.assertEqual((report["outcome"], code), ({"state": "needs_review", "reason": "no_result"}, 21))
 
     def test_stale_result_document_is_not_read(self):
+        # An earlier run left a result that says "downloaded". This run writes none.
         self.result.write_text(json.dumps({"schema": 1, "exit_code": 0, "tracks": [self.track("downloaded")]}))
-        report, _ = self.go(TRACK, self.gofi(12, write=False))
-        self.assertEqual(report["outcome"]["state"], "retry")
+        report, code = self.go(TRACK, self.gofi(0, write=False))
+        self.assertEqual((report["outcome"], code), ({"state": "needs_review", "reason": "no_result"}, 21))
+        self.assertEqual(report["files"], [])
+
+    def test_result_of_another_schema_is_not_trusted(self):
+        report, code = self.go(TRACK, self.gofi(0, [self.track("downloaded")], extra={"schema": 2}))
+        self.assertEqual((report["outcome"], code), ({"state": "needs_review", "reason": "no_result"}, 21))
 
     def test_preflight_codes_map_to_states(self):
         spotify_down = {"deezer": {"status": "authenticated"}, "spotify": {"status": "reauth_required"}}
@@ -211,6 +217,29 @@ class Recovery(Fixture):
         self.assertEqual(len(self.prepared), 1)
         self.assertTrue(self.prepared[0]["refresh"])
         self.assertEqual(report["recovery_attempts"], 1)
+
+    def test_a_second_auth_failure_is_not_recovered_again(self):
+        self.verdict.write_text(json.dumps({"at": 1000, "deezer": {"recovery": "none", "lossless": True}}))
+        (self.root / ".env").write_text("DEEZER_ARL=" + TOKEN + "\n")
+        report, code = self.go(TRACK, self.gofi(10, extra={"provider": "deezer"}), verdict_path=self.verdict, wall=lambda: 1060)
+        self.assertEqual((len(self.commands), len(self.prepared), report["recovery_attempts"]), (2, 1, 1))
+        self.assertEqual((report["outcome"]["state"], code), ("needs_auth", 10))
+        self.assertFalse(self.verdict.exists())
+
+    def test_only_one_recovery_per_run_also_when_the_other_provider_fails_next(self):
+        self.verdict.write_text(json.dumps({"at": 1000, "deezer": {"recovery": "none", "lossless": True}}))
+        (self.root / ".env").write_text("DEEZER_ARL=" + TOKEN + "\n")
+        providers = ["deezer", "spotify", "spotify"]
+
+        def runner(command, **kwargs):
+            self.commands.append(command)
+            Path(command[command.index("--result-json") + 1]).write_text(json.dumps(
+                {"schema": 1, "exit_code": 10, "provider": providers[len(self.commands) - 1], "tracks": []}))
+            return SimpleNamespace(returncode=10, stdout="")
+        report, code = self.go(SPOTIFY, runner, verdict_path=self.verdict, wall=lambda: 1060)
+        self.assertEqual((len(self.commands), len(self.prepared), report["recovery_attempts"]), (2, 1, 1))
+        self.assertEqual((report["outcome"], code),
+                         ({"state": "needs_auth", "provider": "spotify", "reason": "auth_required"}, 10))
 
     def test_failed_recovery_reports_needs_auth_and_clears_verdict(self):
         self.verdict.write_text(json.dumps({"at": 1000, "deezer": {"recovery": "none", "lossless": True}}))
@@ -330,6 +359,18 @@ class Budget(Fixture):
         self.assertEqual(report["outcome"], {"state": "interrupted", "reason": "budget_exhausted"})
 
 
+class StopGofi(unittest.TestCase):
+    def test_a_timeout_asks_gofi_to_stop_and_waits_for_it(self):
+        # The stand-in for GoFi notes that it was asked to stop, then leaves.
+        script = "trap 'echo asked > \"$0\"; exit 0' TERM; while :; do sleep 0.05; done"
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "asked"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run.run_gofi(["/bin/sh", "-c", script, str(marker)], timeout=0.5)
+            self.assertEqual(marker.read_text().strip(), "asked")
+        self.assertIsNone(run._ACTIVE["child"])
+
+
 class KeepAwake(Fixture):
     def test_sidecar_watches_this_process_and_is_stopped(self):
         started = []
@@ -388,6 +429,7 @@ class EnvFilePairing(unittest.TestCase):
 
         def runner(command, *, cwd, env, **kwargs):
             calls.append(list(command))
+            self.assertNotIn("GOFI_ENV_FILE", env)
             if command[-1] == "--help":
                 return SimpleNamespace(returncode=0, stdout="--force --env-file string")
             target = Path(command[command.index("--env-file") + 1])
@@ -395,19 +437,22 @@ class EnvFilePairing(unittest.TestCase):
             self.assertEqual(target.parent, Path(cwd))
             target.write_text("DEEZER_ARL=" + TOKEN + "\n")
             return SimpleNamespace(returncode=0, stdout="private")
-        token, state = auth.browser_candidate("gofi", {"DEEZER_ARL": "a" * 185}, runner)
+        token, state = auth.browser_candidate(
+            "gofi", {"DEEZER_ARL": "a" * 185, "GOFI_ENV_FILE": "/elsewhere/.env"}, runner)
         self.assertEqual((token, state["status"]), (TOKEN, "authenticated"))
         self.assertEqual(calls[0][1:], ["auth", "deezer", "--help"])
         self.assertEqual(calls[1][1:4], ["auth", "deezer", "--force"])
 
     def test_old_build_keeps_the_isolated_folder(self):
         def runner(command, *, cwd, env, **kwargs):
+            # An old build would save straight to the file this names, unchecked.
+            self.assertNotIn("GOFI_ENV_FILE", env)
             if command[-1] == "--help":
                 return SimpleNamespace(returncode=0, stdout="--force")
             self.assertNotIn("--env-file", command)
             (Path(cwd) / ".env").write_text("DEEZER_ARL=" + TOKEN)
             return SimpleNamespace(returncode=0, stdout="")
-        self.assertEqual(auth.browser_candidate("gofi", {}, runner)[0], TOKEN)
+        self.assertEqual(auth.browser_candidate("gofi", {"GOFI_ENV_FILE": "/elsewhere/.env"}, runner)[0], TOKEN)
 
 
 if __name__ == "__main__":

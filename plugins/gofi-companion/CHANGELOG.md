@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+
+- Notice a worker that died: its job is kept as `interrupted` and the lock is freed. Add `job_retry` to resume it under the same request ID.
+- Queue further requests instead of refusing them (up to 10); the same link again returns `duplicate_of`.
+- Retry network and provider failures by themselves with waits of 30 s, 2 min, 10 min, then 30 min for 24 h. Honor a provider's deadline in full. One request tests the provider for all waiting jobs.
+- Hold jobs in `needs_auth` without provider requests while sign-in is broken; they run by themselves once it works.
+- Read GoFi's `--result-json` and exit codes instead of scanning text. Report `verified_existing` and complete collections.
+- Reuse a successful sign-in check for 10 minutes; use one time budget for sign-in, download and verification.
+- Keep the Mac awake while GoFi runs.
+- Use a stored install ID as the host identity; an ID issued by 1.2 is still accepted.
+- Accept an output folder only inside the configured music folders.
+- Add `pump`, an optional relay folder for requests from the phone (off by default) and a printed launch agent template.
+- Write requests and receipts completely before any answer.
+
 ## 1.2.1
 
 - Accept server-prefixed MCP tool names in the external UTCP integration check.
