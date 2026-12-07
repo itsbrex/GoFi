@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -10,6 +11,10 @@ import (
 	"github.com/d-fi/GoFi/logger"
 	"github.com/d-fi/GoFi/types"
 )
+
+// ErrNoMatch means Deezer was asked and has no matching item. It is never
+// returned when the search itself failed.
+var ErrNoMatch = errors.New("no match on Deezer")
 
 // SearchTrackOnDeezer searches for a Spotify track on Deezer
 func SearchTrackOnDeezer(track *models.Track) (types.TrackType, error) {
@@ -54,7 +59,7 @@ func SearchTrackOnDeezer(track *models.Track) (types.TrackType, error) {
 		}
 	}
 
-	return types.TrackType{}, fmt.Errorf("no matching tracks found on Deezer for %q by %q", track.Title, artistName)
+	return types.TrackType{}, fmt.Errorf("no matching tracks found on Deezer for %q by %q: %w", track.Title, artistName, ErrNoMatch)
 }
 
 // matchesSpotifyTrackMetadata keeps broader searches from selecting a cover or
@@ -118,11 +123,11 @@ func SearchAlbumOnDeezer(album *models.Album) (types.AlbumType, error) {
 
 	searchResult, err := SearchMusic(query, 5, "ALBUM")
 	if err != nil {
-		return types.AlbumType{}, fmt.Errorf("failed to search for album: %v", err)
+		return types.AlbumType{}, fmt.Errorf("failed to search for album: %w", err)
 	}
 
 	if len(searchResult.ALBUM.Data) == 0 {
-		return types.AlbumType{}, fmt.Errorf("no matching albums found on Deezer")
+		return types.AlbumType{}, fmt.Errorf("no matching albums found on Deezer: %w", ErrNoMatch)
 	}
 
 	// Get the first result

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/d-fi/GoFi/internal/auth"
+	"github.com/d-fi/GoFi/internal/failure"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/spf13/cobra"
 )
@@ -85,6 +86,13 @@ for the Deezer ARL cookie and save it to your environment.`,
 			},
 		)
 		if err != nil {
+			switch failure.Classify(err) {
+			case failure.Network, failure.RateLimited, failure.Provider:
+				// Deezer could not be asked. This is not a sign-in problem.
+				dm.PrintError("Could not reach Deezer: %v", err)
+				dm.PrintInfo("Your saved session was not changed. Try again in a moment.")
+				return fmt.Errorf("deezer authentication check failed: %w", err)
+			}
 			dm.PrintError("Failed to find an authenticated Deezer ARL cookie: %v", err)
 			fmt.Println()
 			dm.PrintInfo("Please make sure you are logged into Deezer in one of the following browsers:")
@@ -95,7 +103,8 @@ for the Deezer ARL cookie and save it to your environment.`,
 			dm.PrintInfo("  • Comet")
 			fmt.Println()
 			dm.PrintInfo("Alternatively, set DEEZER_ARL manually and run without --force.")
-			return fmt.Errorf("deezer browser authentication failed: %w", err)
+			return &failure.Error{Class: failure.AuthRequired, Provider: "deezer",
+				Err: fmt.Errorf("deezer browser authentication failed: %w", err)}
 		}
 
 		if usedExisting {

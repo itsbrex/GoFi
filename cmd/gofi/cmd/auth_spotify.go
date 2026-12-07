@@ -2,9 +2,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
+	"github.com/d-fi/GoFi/internal/failure"
 	"github.com/d-fi/GoFi/internal/services/spotify"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/spf13/cobra"
@@ -49,7 +51,8 @@ Requires SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in the environment or repos
 			dm.PrintInfo("4. Set them as environment variables:")
 			dm.PrintInfo("   export SPOTIFY_CLIENT_ID='your-client-id'")
 			dm.PrintInfo("   export SPOTIFY_CLIENT_SECRET='your-client-secret'")
-			return fmt.Errorf("missing SPOTIFY_CLIENT_ID or SPOTIFY_CLIENT_SECRET")
+			return &failure.Error{Class: failure.Configuration, Provider: "spotify",
+				Err: errors.New("missing SPOTIFY_CLIENT_ID or SPOTIFY_CLIENT_SECRET")}
 		}
 
 		cfg := spotify.Config{
@@ -66,11 +69,11 @@ Requires SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in the environment or repos
 		if spotifyAuthCheck {
 			client, err := authService.GetClient(cmd.Context())
 			if err != nil {
-				return fmt.Errorf("spotify authentication check failed: %w", err)
+				return spotifyCheckError(err)
 			}
 			user, err := client.CurrentUser(cmd.Context())
 			if err != nil {
-				return fmt.Errorf("spotify authentication check failed; run 'gofi auth spotify': %w", err)
+				return spotifyCheckError(err)
 			}
 			dm.PrintSuccess("Spotify authentication is valid for %s (%s).", user.DisplayName, user.ID)
 			return nil
@@ -108,6 +111,15 @@ Requires SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in the environment or repos
 		dm.PrintSuccess("Authentication token saved to private GoFi configuration.")
 		return nil
 	},
+}
+
+// spotifyCheckError words a failed --check by its cause. Only a missing or
+// rejected sign-in is answered with "sign in again"; a timeout is not.
+func spotifyCheckError(err error) error {
+	if failure.Classify(err) == failure.AuthRequired {
+		return fmt.Errorf("spotify authentication check failed; run 'gofi auth spotify': %w", err)
+	}
+	return fmt.Errorf("spotify authentication check could not be completed; the stored sign-in was not changed: %w", err)
 }
 
 func init() {

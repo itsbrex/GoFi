@@ -2,139 +2,161 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/d-fi/GoFi/api"
 	"github.com/d-fi/GoFi/download"
+	"github.com/d-fi/GoFi/internal/failure"
 	"github.com/d-fi/GoFi/internal/models"
 	"github.com/d-fi/GoFi/internal/services/spotify"
 	"github.com/d-fi/GoFi/internal/ui"
 	internalutils "github.com/d-fi/GoFi/internal/utils"
+	"github.com/d-fi/GoFi/request"
 	"github.com/d-fi/GoFi/types"
 	"github.com/d-fi/GoFi/utils"
 	"github.com/spf13/cobra"
 	"github.com/vbauerster/mpb/v8"
 )
 
-// downloadHandlerImproved processes downloads with improved UI
+// downloadHandlerImproved processes downloads with improved UI.
+//
+// One root context covers the whole command: a single Ctrl-C or SIGTERM stops
+// every worker and transfer. The exit code and, when asked for, the result
+// file describe what happened to every requested track.
 func downloadHandlerImproved(cmd *cobra.Command, url string, downloadPath string, quality int, concurrency int) error {
-	ctx := context.Background()
+	ctx, stop := rootContext()
+	defer stop()
+	// A signal also ends an API call that is waiting on a silent provider.
+	request.SetBaseContext(ctx)
 
+	r := newRun(url, quality)
+	fatal := r.dispatch(ctx, cmd, url, downloadPath, quality, concurrency)
+	signaled := ctx.Err() != nil
+	code := r.finish(fatal, signaled)
+
+	if resultJSONPath != "" {
+		if err := r.write(resultJSONPath); err != nil {
+			ui.ErrorWithIcon("Could not write the result file: %v", err)
+			if code == failure.ExitOK {
+				code = failure.ExitFailure
+			}
+		}
+	}
+	if code == failure.ExitOK {
+		return nil
+	}
+	return &exitError{code: code, err: r.failureMessage(fatal, signaled)}
+}
+
+// failureMessage is the one line a failed command ends with.
+func (r *run) failureMessage(fatal error, signaled bool) error {
+	present, failed, interrupted := r.counts()
+	switch {
+	case signaled:
+		return fmt.Errorf("stopped by signal: %d track(s) saved, %d not finished", present, interrupted+failed)
+	case fatal != nil:
+		return fatal
+	case r.stopErr != nil:
+		return fmt.Errorf("%d track(s) saved, %d failed, %d not started: %w", present, failed, interrupted, r.stopErr)
+	}
+	return fmt.Errorf("%d out of %d tracks failed to download", failed+interrupted, present+failed+interrupted)
+}
+
+func (r *run) dispatch(ctx context.Context, cmd *cobra.Command, url string, downloadPath string, quality int, concurrency int) error {
 	// Parse the URL to identify its type
 	parsedInfo, err := internalutils.ParseMusicURL(url)
 	if err != nil {
 		ui.ErrorWithIcon("Failed to parse URL: %v", err)
-		return err
+		return &failure.Error{Class: failure.Configuration, Err: fmt.Errorf("failed to parse URL: %w", err)}
 	}
+	r.setKind(kindOf(parsedInfo.Type))
 
 	downloadPath, err = resolveDownloadPath(cmd, parsedInfo.Type, downloadPath)
 	if err != nil {
 		ui.ErrorWithIcon("%v", err)
-		return err
+		return &failure.Error{Class: failure.Configuration, Err: err}
 	}
 	printResolvedDownloadPath(downloadPath)
 
-	// Handle Spotify URLs
-	if parsedInfo.Source == "spotify" {
-		return handleSpotifyDownloadImproved(ctx, parsedInfo, downloadPath, quality, concurrency)
+	switch parsedInfo.Source {
+	case "spotify":
+		return r.handleSpotifyDownload(ctx, parsedInfo, downloadPath, quality, concurrency)
+	case "deezer":
+		return r.handleDeezerDownload(ctx, parsedInfo, downloadPath, quality, concurrency)
 	}
-
-	// Handle Deezer URLs directly
-	if parsedInfo.Source == "deezer" {
-		return handleDeezerDownloadImproved(ctx, parsedInfo, downloadPath, quality, concurrency)
-	}
-
 	ui.ErrorWithIcon("Unsupported URL source: %s", parsedInfo.Source)
-	return fmt.Errorf("unsupported URL source: %s", parsedInfo.Source)
+	return &failure.Error{Class: failure.Configuration, Err: fmt.Errorf("unsupported URL source: %s", parsedInfo.Source)}
 }
 
-// handleSpotifyDownloadImproved processes Spotify URLs with improved UI
-func handleSpotifyDownloadImproved(ctx context.Context, parsedInfo *internalutils.ParsedURLInfo, downloadPath string, quality int, concurrency int) error {
-	// Get the Spotify client
-	client, _ := getAuthenticatedSpotifyClient(ctx)
-	if client == nil {
-		ui.ErrorWithIcon("Could not get authenticated Spotify client")
-		ui.InfoWithIcon("Run 'gofi auth spotify' to authenticate first")
-		return fmt.Errorf("could not get authenticated Spotify client")
+func kindOf(contentType internalutils.ParsedURLType) string {
+	switch contentType {
+	case internalutils.SpotifyTrack, internalutils.DeezerTrack:
+		return "track"
+	case internalutils.SpotifyAlbum, internalutils.DeezerAlbum:
+		return "album"
+	case internalutils.SpotifyPlaylist, internalutils.DeezerPlaylist:
+		return "playlist"
+	}
+	return ""
+}
+
+// handleSpotifyDownload processes Spotify URLs.
+func (r *run) handleSpotifyDownload(ctx context.Context, parsedInfo *internalutils.ParsedURLInfo, downloadPath string, quality int, concurrency int) error {
+	client, err := authenticatedSpotifyClient(ctx)
+	if err != nil {
+		// Only a missing or rejected sign-in is answered with "sign in again".
+		// A timeout or a server error says so instead.
+		switch failure.Classify(err) {
+		case failure.AuthRequired:
+			ui.ErrorWithIcon("Spotify sign-in required: %v", err)
+			ui.InfoWithIcon("Run 'gofi auth spotify' to authenticate first")
+		case failure.Configuration:
+			ui.ErrorWithIcon("Spotify is not set up: %v", err)
+		default:
+			ui.ErrorWithIcon("Could not reach Spotify: %v", err)
+			ui.InfoWithIcon("Your saved Spotify sign-in was not changed. Try again in a moment.")
+		}
+		return err
 	}
 
-	// Create Spotify service
 	spotifyService := spotify.NewSpotifyService(client)
 	if spotifyService == nil {
 		ui.ErrorWithIcon("Failed to initialize Spotify service")
 		return fmt.Errorf("failed to initialize Spotify service")
 	}
 
-	// Process based on content type
 	switch parsedInfo.Type {
 	case internalutils.SpotifyTrack:
-		return handleSpotifyTrackImproved(ctx, spotifyService, parsedInfo.ID, downloadPath, quality)
-
+		return r.handleSpotifyTrack(ctx, spotifyService, parsedInfo.ID, downloadPath, quality)
 	case internalutils.SpotifyAlbum:
-		return handleSpotifyAlbumImproved(ctx, spotifyService, parsedInfo.ID, downloadPath, quality, concurrency)
-
+		return r.handleSpotifyAlbum(ctx, spotifyService, parsedInfo.ID, downloadPath, quality, concurrency)
 	case internalutils.SpotifyPlaylist:
-		return handleSpotifyPlaylistImproved(ctx, spotifyService, parsedInfo.ID, downloadPath, quality, concurrency)
-
-	default:
-		ui.ErrorWithIcon("Unsupported Spotify content type: %s", parsedInfo.Type)
-		return fmt.Errorf("unsupported Spotify content type: %s", parsedInfo.Type)
+		return r.handleSpotifyPlaylist(ctx, spotifyService, parsedInfo.ID, downloadPath, quality, concurrency)
 	}
+	ui.ErrorWithIcon("Unsupported Spotify content type: %s", parsedInfo.Type)
+	return &failure.Error{Class: failure.Configuration, Err: fmt.Errorf("unsupported Spotify content type: %s", parsedInfo.Type)}
 }
 
-// handleDeezerDownloadImproved processes Deezer URLs with improved UI
-func handleDeezerDownloadImproved(ctx context.Context, parsedInfo *internalutils.ParsedURLInfo, downloadPath string, quality int, concurrency int) error {
-	// Process based on content type
+// handleDeezerDownload processes Deezer URLs.
+func (r *run) handleDeezerDownload(ctx context.Context, parsedInfo *internalutils.ParsedURLInfo, downloadPath string, quality int, concurrency int) error {
 	switch parsedInfo.Type {
 	case internalutils.DeezerTrack:
-		return handleDeezerTrackImproved(parsedInfo.ID, downloadPath, quality)
-
+		return r.handleDeezerTrack(ctx, parsedInfo.ID, downloadPath, quality)
 	case internalutils.DeezerAlbum:
-		return handleDeezerAlbumImproved(parsedInfo.ID, downloadPath, quality, concurrency)
-
+		return r.handleDeezerAlbum(ctx, parsedInfo.ID, downloadPath, quality, concurrency)
 	case internalutils.DeezerPlaylist:
-		return handleDeezerPlaylistImproved(parsedInfo.ID, downloadPath, quality, concurrency)
-
-	default:
-		ui.ErrorWithIcon("Unsupported Deezer content type: %s", parsedInfo.Type)
-		return fmt.Errorf("unsupported Deezer content type: %s", parsedInfo.Type)
+		return r.handleDeezerPlaylist(ctx, parsedInfo.ID, downloadPath, quality, concurrency)
 	}
+	ui.ErrorWithIcon("Unsupported Deezer content type: %s", parsedInfo.Type)
+	return &failure.Error{Class: failure.Configuration, Err: fmt.Errorf("unsupported Deezer content type: %s", parsedInfo.Type)}
 }
 
-// handleSpotifyTrackImproved handles downloading a single Spotify track with improved UI
-func handleSpotifyTrackImproved(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int) error {
-	ui.Header("═══ ♫ Spotify Track Download ═══")
-	fmt.Println()
-
-	// Fetch track from Spotify
-	fmt.Print(ui.InfoString("🔍 Searching Spotify for track info... "))
-	track, err := spotifyService.FetchTrack(ctx, id)
-	if err != nil {
-		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to fetch track from Spotify: %v", err)
-	}
-	fmt.Println(ui.SuccessString("✓"))
-
-	// Find matching track on Deezer
-	fmt.Print(ui.InfoString("🔍 Searching Deezer for matching track... "))
-	deezerTrack, err := api.SearchTrackOnDeezer(track)
-	if err != nil {
-		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to find track on Deezer: %v", err)
-	}
-	fmt.Println(ui.SuccessString("✓"))
-
-	// Print track info
-	fmt.Println()
-	ui.InfoBold("Track Details:")
-	fmt.Printf("  ♫ Title:   %s\n", deezerTrack.SNG_TITLE)
-	fmt.Printf("  ♫ Artist:  %s\n", deezerTrack.ART_NAME)
-	fmt.Printf("  ♫ Album:   %s\n", deezerTrack.ALB_TITLE)
+func printQuality(quality int) {
 	fmt.Print("  ♫ Quality: ")
 	switch quality {
 	case 9:
@@ -146,26 +168,64 @@ func handleSpotifyTrackImproved(ctx context.Context, spotifyService *spotify.Spo
 	default:
 		fmt.Printf("Quality %d\n", quality)
 	}
-	fmt.Println()
-
-	// Create a folder with the artist name
-	artistFolder := filepath.Join(downloadPath, deezerTrack.ART_NAME)
-
-	// Custom filename for the track: Artist - Title
-	customFilename := fmt.Sprintf("%s - %s", deezerTrack.ART_NAME, deezerTrack.SNG_TITLE)
-
-	// Create progress manager for single track
-	pm := ui.NewProgressManager()
-	defer pm.Wait()
-
-	bar := pm.AddDownloadBar(customFilename, 0)
-
-	// Download the track
-	return downloadTrackImproved(deezerTrack, artistFolder, quality, customFilename, bar)
 }
 
-// handleDeezerTrackImproved handles downloading a single Deezer track with improved UI
-func handleDeezerTrackImproved(id string, downloadPath string, quality int) error {
+func printTrackDetails(track types.TrackType, quality int) {
+	fmt.Println()
+	ui.InfoBold("Track Details:")
+	fmt.Printf("  ♫ Title:   %s\n", track.SNG_TITLE)
+	fmt.Printf("  ♫ Artist:  %s\n", track.ART_NAME)
+	fmt.Printf("  ♫ Album:   %s\n", track.ALB_TITLE)
+	printQuality(quality)
+	fmt.Println()
+}
+
+// downloadResolvedTrack saves one already looked-up track in its artist folder.
+func (r *run) downloadResolvedTrack(ctx context.Context, track types.TrackType, downloadPath string, quality int) {
+	job := batchJob{
+		label:   trackFilename(track),
+		seed:    trackResultFor(track),
+		resolve: func(context.Context) (types.TrackType, error) { return track, nil },
+	}
+	r.downloadBatch(ctx, []batchJob{job}, filepath.Join(downloadPath, track.ART_NAME), quality, 1, fetchTrack)
+}
+
+// handleSpotifyTrack handles downloading a single Spotify track.
+func (r *run) handleSpotifyTrack(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int) error {
+	ui.Header("═══ ♫ Spotify Track Download ═══")
+	fmt.Println()
+
+	fmt.Print(ui.InfoString("🔍 Searching Spotify for track info... "))
+	track, err := spotifyService.FetchTrack(ctx, id)
+	if err != nil {
+		fmt.Println(ui.ErrorString("✗"))
+		return fmt.Errorf("failed to fetch track from Spotify: %w", err)
+	}
+	fmt.Println(ui.SuccessString("✓"))
+
+	fmt.Print(ui.InfoString("🔍 Searching Deezer for matching track... "))
+	deezerTrack, err := api.SearchTrackOnDeezer(track)
+	if err != nil {
+		fmt.Println(ui.ErrorString("✗"))
+		seed := spotifySeed(*track)
+		if errors.Is(err, api.ErrNoMatch) {
+			// Deezer answered: it does not have this track. That is a result, not a crash.
+			seed.Outcome, seed.Message, seed.class = outcomeNotFound, err.Error(), failure.Other
+			r.record(seed)
+			ui.ErrorWithIcon("Not found on Deezer: %s", spotifyLabel(*track))
+			return nil
+		}
+		return fmt.Errorf("failed to find track on Deezer: %w", err)
+	}
+	fmt.Println(ui.SuccessString("✓"))
+
+	printTrackDetails(deezerTrack, quality)
+	r.downloadResolvedTrack(ctx, deezerTrack, downloadPath, quality)
+	return nil
+}
+
+// handleDeezerTrack handles downloading a single Deezer track.
+func (r *run) handleDeezerTrack(ctx context.Context, id string, downloadPath string, quality int) error {
 	ui.Header("═══ ♫ Deezer Track Download ═══")
 	fmt.Println()
 
@@ -173,47 +233,17 @@ func handleDeezerTrackImproved(id string, downloadPath string, quality int) erro
 	track, err := api.GetTrackInfo(id)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to get track info from Deezer: %v", err)
+		return fmt.Errorf("failed to get track info from Deezer: %w", err)
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
-	// Print track info
-	fmt.Println()
-	ui.InfoBold("Track Details:")
-	fmt.Printf("  ♫ Title:   %s\n", track.SNG_TITLE)
-	fmt.Printf("  ♫ Artist:  %s\n", track.ART_NAME)
-	fmt.Printf("  ♫ Album:   %s\n", track.ALB_TITLE)
-	fmt.Print("  ♫ Quality: ")
-	switch quality {
-	case 9:
-		ui.Success("FLAC (Lossless)")
-	case 3:
-		ui.Info("MP3 320kbps")
-	case 1:
-		ui.Warning("MP3 128kbps")
-	default:
-		fmt.Printf("Quality %d\n", quality)
-	}
-	fmt.Println()
-
-	// Create a folder with the artist name
-	artistFolder := filepath.Join(downloadPath, track.ART_NAME)
-
-	// Custom filename for the track: Artist - Title
-	customFilename := fmt.Sprintf("%s - %s", track.ART_NAME, track.SNG_TITLE)
-
-	// Create progress manager for single track
-	pm := ui.NewProgressManager()
-	defer pm.Wait()
-
-	bar := pm.AddDownloadBar(customFilename, 0)
-
-	// Download the track
-	return downloadTrackImproved(track, artistFolder, quality, customFilename, bar)
+	printTrackDetails(track, quality)
+	r.downloadResolvedTrack(ctx, track, downloadPath, quality)
+	return nil
 }
 
-// handleSpotifyAlbumImproved handles downloading a Spotify album with improved UI
-func handleSpotifyAlbumImproved(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int, concurrency int) error {
+// handleSpotifyAlbum handles downloading a Spotify album.
+func (r *run) handleSpotifyAlbum(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int, concurrency int) error {
 	ui.Header("═══ ♫ Spotify Album Download ═══")
 	fmt.Println()
 
@@ -221,101 +251,42 @@ func handleSpotifyAlbumImproved(ctx context.Context, spotifyService *spotify.Spo
 	album, tracks, err := spotifyService.FetchAlbum(ctx, id)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to fetch album from Spotify: %v", err)
+		return fmt.Errorf("failed to fetch album from Spotify: %w", err)
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
-	artistName := joinArtistNames(album.Artists)
 	fmt.Println()
 	ui.InfoBold("Album Details:")
 	fmt.Printf("  ♫ Title:   %s\n", album.Title)
-	fmt.Printf("  ♫ Artist:  %s\n", artistName)
+	fmt.Printf("  ♫ Artist:  %s\n", joinArtistNames(album.Artists))
 	fmt.Printf("  ♫ Tracks:  %d\n", len(tracks))
-	fmt.Print("  ♫ Quality: ")
-	switch quality {
-	case 9:
-		ui.Success("FLAC (Lossless)")
-	case 3:
-		ui.Info("MP3 320kbps")
-	case 1:
-		ui.Warning("MP3 128kbps")
-	default:
-		fmt.Printf("Quality %d\n", quality)
-	}
+	printQuality(quality)
 	fmt.Println()
 
-	// Find matching album on Deezer
 	fmt.Print(ui.InfoString("🔍 Searching Deezer for matching album... "))
 	deezerAlbum, err := api.SearchAlbumOnDeezer(album)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
+		if !errors.Is(err, api.ErrNoMatch) {
+			return fmt.Errorf("failed to search Deezer for the album: %w", err)
+		}
 		ui.WarningWithIcon("Could not find album on Deezer. Trying to match individual tracks...")
-		return downloadSpotifyTracksIndividuallyImproved(tracks, downloadPath, quality, "", concurrency)
+		r.downloadSpotifyTracks(ctx, tracks, downloadPath, quality, concurrency)
+		return nil
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
-	// Create a folder for the album
-	albumPath := filepath.Join(downloadPath, deezerAlbum.ALB_TITLE)
-
-	// Get album tracks
 	albumTracks, err := api.GetAlbumTracks(fmt.Sprint(deezerAlbum.ALB_ID))
 	if err != nil {
 		ui.ErrorWithIcon("Failed to get album tracks from Deezer: %v", err)
-		return fmt.Errorf("failed to get album tracks from Deezer: %v", err)
+		return fmt.Errorf("failed to get album tracks from Deezer: %w", err)
 	}
-
-	// Download the tracks
-	total := len(albumTracks.Data)
-
-	ui.InfoWithIcon("Starting download of %d tracks with %d concurrent downloads...", total, concurrency)
-	fmt.Println()
-
-	// Convert track data to downloadable tracks
-	trackList := make([]types.TrackType, 0, total)
-	for _, track := range albumTracks.Data {
-		trackInfo, err := api.GetTrackInfo(fmt.Sprint(track.SNG_ID))
-		if err != nil {
-			ui.ErrorWithIcon("Failed to get info for: %s", track.SNG_TITLE)
-			continue
-		}
-		trackList = append(trackList, trackInfo)
-	}
-
-	succeeded, failed := downloadTracksConcurrently(trackList, albumPath, quality, concurrency)
-
-	fmt.Println()
-	fmt.Println(strings.Repeat("─", 50))
-	ui.InfoBold("Download Summary")
-	fmt.Println(strings.Repeat("─", 50))
-
-	if succeeded > 0 {
-		ui.SuccessWithIcon("Succeeded: %d", succeeded)
-	}
-	if failed > 0 {
-		ui.ErrorWithIcon("Failed:    %d", failed)
-	}
-	fmt.Printf("  Total:     %d\n", total)
-
-	if failed == 0 {
-		fmt.Println()
-		ui.SuccessWithIcon("All downloads completed successfully!")
-	} else if succeeded == 0 {
-		fmt.Println()
-		ui.ErrorWithIcon("All downloads failed.")
-	} else {
-		fmt.Println()
-		ui.WarningWithIcon("Some downloads failed. Check the errors above.")
-	}
-	fmt.Println(strings.Repeat("─", 50))
-
-	if failed > 0 {
-		return fmt.Errorf("some tracks failed to download")
-	}
+	r.downloadDeezerTracks(ctx, albumTracks.Data, filepath.Join(downloadPath, deezerAlbum.ALB_TITLE), quality, concurrency)
 	return nil
 }
 
-// handleDeezerAlbumImproved handles downloading a Deezer album with improved UI
-func handleDeezerAlbumImproved(id string, downloadPath string, quality int, concurrency int) error {
+// handleDeezerAlbum handles downloading a Deezer album.
+func (r *run) handleDeezerAlbum(ctx context.Context, id string, downloadPath string, quality int, concurrency int) error {
 	ui.Header("═══ ♫ Deezer Album Download ═══")
 	fmt.Println()
 
@@ -323,15 +294,14 @@ func handleDeezerAlbumImproved(id string, downloadPath string, quality int, conc
 	album, err := api.GetAlbumInfo(id)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to get album info from Deezer: %v", err)
+		return fmt.Errorf("failed to get album info from Deezer: %w", err)
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
-	// Get album tracks
 	albumTracks, err := api.GetAlbumTracks(id)
 	if err != nil {
 		ui.ErrorWithIcon("Failed to get album tracks from Deezer: %v", err)
-		return fmt.Errorf("failed to get album tracks from Deezer: %v", err)
+		return fmt.Errorf("failed to get album tracks from Deezer: %w", err)
 	}
 
 	fmt.Println()
@@ -339,74 +309,15 @@ func handleDeezerAlbumImproved(id string, downloadPath string, quality int, conc
 	fmt.Printf("  ♫ Title:   %s\n", album.ALB_TITLE)
 	fmt.Printf("  ♫ Artist:  %s\n", album.ART_NAME)
 	fmt.Printf("  ♫ Tracks:  %d\n", len(albumTracks.Data))
-	fmt.Print("  ♫ Quality: ")
-	switch quality {
-	case 9:
-		ui.Success("FLAC (Lossless)")
-	case 3:
-		ui.Info("MP3 320kbps")
-	case 1:
-		ui.Warning("MP3 128kbps")
-	default:
-		fmt.Printf("Quality %d\n", quality)
-	}
+	printQuality(quality)
 	fmt.Println()
 
-	// Create a folder for the album
-	albumPath := filepath.Join(downloadPath, album.ALB_TITLE)
-
-	// Download the tracks
-	total := len(albumTracks.Data)
-
-	ui.InfoWithIcon("Starting download of %d tracks with %d concurrent downloads...", total, concurrency)
-	fmt.Println()
-
-	// Convert track data to downloadable tracks
-	trackList := make([]types.TrackType, 0, total)
-	for _, track := range albumTracks.Data {
-		trackInfo, err := api.GetTrackInfo(fmt.Sprint(track.SNG_ID))
-		if err != nil {
-			ui.ErrorWithIcon("Failed to get info for: %s", track.SNG_TITLE)
-			continue
-		}
-		trackList = append(trackList, trackInfo)
-	}
-
-	succeeded, failed := downloadTracksConcurrently(trackList, albumPath, quality, concurrency)
-
-	fmt.Println()
-	fmt.Println(strings.Repeat("─", 50))
-	ui.InfoBold("Download Summary")
-	fmt.Println(strings.Repeat("─", 50))
-
-	if succeeded > 0 {
-		ui.SuccessWithIcon("Succeeded: %d", succeeded)
-	}
-	if failed > 0 {
-		ui.ErrorWithIcon("Failed:    %d", failed)
-	}
-	fmt.Printf("  Total:     %d\n", total)
-
-	if failed == 0 {
-		fmt.Println()
-		ui.SuccessWithIcon("All downloads completed successfully!")
-	} else if succeeded == 0 {
-		fmt.Println()
-		ui.ErrorWithIcon("All downloads failed.")
-	} else {
-		fmt.Println()
-		ui.WarningWithIcon("Some downloads failed. Check the errors above.")
-	}
-	fmt.Println(strings.Repeat("─", 50))
-
-	if failed > 0 {
-		return fmt.Errorf("some tracks failed to download")
-	}
+	r.downloadDeezerTracks(ctx, albumTracks.Data, filepath.Join(downloadPath, album.ALB_TITLE), quality, concurrency)
 	return nil
 }
 
-// handleSpotifyPlaylistImproved handles downloading a Spotify playlist with improved UI
-func handleSpotifyPlaylistImproved(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int, concurrency int) error {
+// handleSpotifyPlaylist handles downloading a Spotify playlist.
+func (r *run) handleSpotifyPlaylist(ctx context.Context, spotifyService *spotify.SpotifyService, id string, downloadPath string, quality int, concurrency int) error {
 	ui.Header("═══ ♫ Spotify Playlist Download ═══")
 	fmt.Println()
 
@@ -414,7 +325,7 @@ func handleSpotifyPlaylistImproved(ctx context.Context, spotifyService *spotify.
 	playlist, tracks, err := spotifyService.FetchPlaylist(ctx, id)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to fetch playlist from Spotify: %v", err)
+		return fmt.Errorf("failed to fetch playlist from Spotify: %w", err)
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
@@ -425,27 +336,15 @@ func handleSpotifyPlaylistImproved(ctx context.Context, spotifyService *spotify.
 		fmt.Printf("  ♫ Owner:   %s\n", playlist.OwnerName)
 	}
 	fmt.Printf("  ♫ Tracks:  %d\n", len(tracks))
-	fmt.Print("  ♫ Quality: ")
-	switch quality {
-	case 9:
-		ui.Success("FLAC (Lossless)")
-	case 3:
-		ui.Info("MP3 320kbps")
-	case 1:
-		ui.Warning("MP3 128kbps")
-	default:
-		fmt.Printf("Quality %d\n", quality)
-	}
+	printQuality(quality)
 	fmt.Println()
 
-	// Create a folder for the playlist using just the playlist name
-	playlistPath := filepath.Join(downloadPath, playlist.Title)
-
-	return downloadSpotifyTracksIndividuallyImproved(tracks, playlistPath, quality, "", concurrency)
+	r.downloadSpotifyTracks(ctx, tracks, filepath.Join(downloadPath, playlist.Title), quality, concurrency)
+	return nil
 }
 
-// handleDeezerPlaylistImproved handles downloading a Deezer playlist with improved UI
-func handleDeezerPlaylistImproved(id string, downloadPath string, quality int, concurrency int) error {
+// handleDeezerPlaylist handles downloading a Deezer playlist.
+func (r *run) handleDeezerPlaylist(ctx context.Context, id string, downloadPath string, quality int, concurrency int) error {
 	ui.Header("═══ ♫ Deezer Playlist Download ═══")
 	fmt.Println()
 
@@ -453,338 +352,179 @@ func handleDeezerPlaylistImproved(id string, downloadPath string, quality int, c
 	playlist, err := api.GetPlaylistInfo(id)
 	if err != nil {
 		fmt.Println(ui.ErrorString("✗"))
-		return fmt.Errorf("failed to get playlist info from Deezer: %v", err)
+		return fmt.Errorf("failed to get playlist info from Deezer: %w", err)
 	}
 	fmt.Println(ui.SuccessString("✓"))
 
-	// Get playlist tracks
 	tracks, err := api.GetPlaylistTracks(id)
 	if err != nil {
 		ui.ErrorWithIcon("Failed to get playlist tracks from Deezer: %v", err)
-		return fmt.Errorf("failed to get playlist tracks from Deezer: %v", err)
+		return fmt.Errorf("failed to get playlist tracks from Deezer: %w", err)
 	}
 
 	fmt.Println()
 	ui.InfoBold("Playlist Details:")
 	fmt.Printf("  ♫ Title:   %s\n", playlist.Title)
 	fmt.Printf("  ♫ Tracks:  %d\n", len(tracks.Data))
-	fmt.Print("  ♫ Quality: ")
-	switch quality {
-	case 9:
-		ui.Success("FLAC (Lossless)")
-	case 3:
-		ui.Info("MP3 320kbps")
-	case 1:
-		ui.Warning("MP3 128kbps")
+	printQuality(quality)
+	fmt.Println()
+
+	r.downloadDeezerTracks(ctx, tracks.Data, filepath.Join(downloadPath, playlist.Title), quality, concurrency)
+	return nil
+}
+
+// downloadDeezerTracks downloads a list of Deezer tracks into dir. The full
+// track info is looked up inside the workers, so the first transfer starts at
+// once and a failed lookup is a failed track, never a dropped one.
+func (r *run) downloadDeezerTracks(ctx context.Context, tracks []types.TrackType, dir string, quality int, concurrency int) {
+	ui.InfoWithIcon("Starting download of %d tracks with %d concurrent downloads...", len(tracks), concurrency)
+	fmt.Println()
+
+	jobs := make([]batchJob, 0, len(tracks))
+	for _, track := range tracks {
+		id := fmt.Sprint(track.SNG_ID)
+		jobs = append(jobs, batchJob{
+			label:   trackFilename(track),
+			seed:    trackResultFor(track),
+			resolve: func(context.Context) (types.TrackType, error) { return api.GetTrackInfo(id) },
+		})
+	}
+	r.downloadBatch(ctx, jobs, dir, quality, concurrency, fetchTrack)
+	r.printSummary()
+}
+
+// downloadSpotifyTracks matches each Spotify track on Deezer and downloads it.
+func (r *run) downloadSpotifyTracks(ctx context.Context, tracks []models.Track, dir string, quality int, concurrency int) {
+	ui.InfoWithIcon("Matching %d tracks from Spotify to Deezer with %d concurrent downloads...", len(tracks), concurrency)
+	fmt.Println()
+
+	jobs := make([]batchJob, 0, len(tracks))
+	for _, track := range tracks {
+		jobs = append(jobs, batchJob{
+			label: spotifyLabel(track),
+			seed:  spotifySeed(track),
+			resolve: func(ctx context.Context) (types.TrackType, error) {
+				// A short pause keeps a long playlist from flooding the search API.
+				select {
+				case <-ctx.Done():
+					return types.TrackType{}, ctx.Err()
+				case <-time.After(300 * time.Millisecond):
+				}
+				return api.SearchTrackOnDeezer(&track)
+			},
+		})
+	}
+	r.downloadBatch(ctx, jobs, dir, quality, concurrency, fetchTrack)
+	r.printSummary()
+}
+
+func spotifyLabel(track models.Track) string {
+	return fmt.Sprintf("%s by %s", track.Title, joinArtistNames(track.Artists))
+}
+
+func spotifySeed(track models.Track) trackResult {
+	seed := trackResult{Title: track.Title, Artist: joinArtistNames(track.Artists), ISRC: track.ISRC}
+	if track.ID != "" {
+		seed.ID = "spotify:" + track.ID
+	}
+	return seed
+}
+
+// trackFilename is the file name, without extension, a track is saved under.
+func trackFilename(track types.TrackType) string {
+	return fmt.Sprintf("%s - %s", track.ART_NAME, track.SNG_TITLE)
+}
+
+// printSummary prints the totals of a batch.
+func (r *run) printSummary() {
+	present, failed, interrupted := r.counts()
+
+	fmt.Println()
+	fmt.Println(strings.Repeat("─", 50))
+	ui.InfoBold("Download Summary")
+	fmt.Println(strings.Repeat("─", 50))
+	if present > 0 {
+		ui.SuccessWithIcon("Succeeded: %d", present)
+	}
+	if failed > 0 {
+		ui.ErrorWithIcon("Failed:    %d", failed)
+	}
+	if interrupted > 0 {
+		ui.WarningWithIcon("Not finished: %d", interrupted)
+	}
+	fmt.Printf("  Total:     %d\n", present+failed+interrupted)
+
+	fmt.Println()
+	switch {
+	case failed == 0 && interrupted == 0:
+		ui.SuccessWithIcon("All downloads completed successfully!")
+	case interrupted > 0:
+		ui.WarningWithIcon("The run stopped early. Run the same command again to finish it.")
+	case present == 0:
+		ui.ErrorWithIcon("All downloads failed.")
 	default:
-		fmt.Printf("Quality %d\n", quality)
-	}
-	fmt.Println()
-
-	// Create a folder for the playlist using just the playlist name
-	playlistPath := filepath.Join(downloadPath, playlist.Title)
-
-	// Download the tracks
-	total := len(tracks.Data)
-
-	ui.InfoWithIcon("Starting download of %d tracks with %d concurrent downloads...", total, concurrency)
-	fmt.Println()
-
-	// Convert track data to downloadable tracks
-	trackList := make([]types.TrackType, 0, total)
-	for _, track := range tracks.Data {
-		trackInfo, err := api.GetTrackInfo(fmt.Sprint(track.SNG_ID))
-		if err != nil {
-			ui.ErrorWithIcon("Failed to get info for: %s by %s", track.SNG_TITLE, track.ART_NAME)
-			continue
-		}
-		trackList = append(trackList, trackInfo)
-	}
-
-	succeeded, failed := downloadTracksConcurrently(trackList, playlistPath, quality, concurrency)
-
-	fmt.Println()
-	fmt.Println(strings.Repeat("─", 50))
-	ui.InfoBold("Download Summary")
-	fmt.Println(strings.Repeat("─", 50))
-
-	if succeeded > 0 {
-		ui.SuccessWithIcon("Succeeded: %d", succeeded)
-	}
-	if failed > 0 {
-		ui.ErrorWithIcon("Failed:    %d", failed)
-	}
-	fmt.Printf("  Total:     %d\n", total)
-
-	if failed == 0 {
-		fmt.Println()
-		ui.SuccessWithIcon("All downloads completed successfully!")
-	} else if succeeded == 0 {
-		fmt.Println()
-		ui.ErrorWithIcon("All downloads failed.")
-	} else {
-		fmt.Println()
 		ui.WarningWithIcon("Some downloads failed. Check the errors above.")
 	}
 	fmt.Println(strings.Repeat("─", 50))
-
-	if failed > 0 {
-		return fmt.Errorf("%d out of %d tracks failed to download", failed, total)
-	}
-	return nil
 }
 
-// downloadSpotifyTracksIndividuallyImproved searches for and downloads each track individually with improved UI
-func downloadSpotifyTracksIndividuallyImproved(tracks []models.Track, downloadPath string, quality int, playlistName string, concurrency int) error {
-	total := len(tracks)
+// fetchTrack makes one track present in dir: it links a copy that already
+// exists elsewhere when that is switched on, and downloads otherwise.
+func fetchTrack(ctx context.Context, track types.TrackType, dir string, quality int, bar *mpb.Bar) (trackResult, error) {
+	result := trackResultFor(track)
+	filename := trackFilename(track)
 
-	ui.InfoWithIcon("Matching %d tracks from Spotify to Deezer with %d concurrent downloads...", total, concurrency)
-	fmt.Println()
-
-	succeeded, failed := downloadSpotifyTracksConcurrently(tracks, downloadPath, quality, concurrency)
-
-	fmt.Println()
-	fmt.Println(strings.Repeat("─", 50))
-	ui.InfoBold("Download Summary")
-	fmt.Println(strings.Repeat("─", 50))
-
-	if succeeded > 0 {
-		ui.SuccessWithIcon("Succeeded: %d", succeeded)
-	}
-	if failed > 0 {
-		ui.ErrorWithIcon("Failed:    %d", failed)
-	}
-	fmt.Printf("  Total:     %d\n", total)
-
-	if failed == 0 {
-		fmt.Println()
-		ui.SuccessWithIcon("All downloads completed successfully!")
-	} else if succeeded == 0 {
-		fmt.Println()
-		ui.ErrorWithIcon("All downloads failed.")
-	} else {
-		fmt.Println()
-		ui.WarningWithIcon("Some downloads failed. Check the errors above.")
-	}
-	fmt.Println(strings.Repeat("─", 50))
-
-	if failed > 0 {
-		return fmt.Errorf("%d out of %d tracks failed to download", failed, total)
-	}
-	return nil
-}
-
-// downloadTrackImproved downloads a single track from Deezer with improved UI
-// If bar is nil, the download will proceed without a progress bar
-func downloadTrackImproved(track types.TrackType, downloadPath string, quality int, customFilename string, bar *mpb.Bar) error {
 	// Determine cover size based on quality
 	coverSize := 500
 	if quality == 9 {
 		coverSize = 1000
 	}
 
-	// Create the directory if it doesn't exist
-	if err := os.MkdirAll(downloadPath, 0755); err != nil {
-		return fmt.Errorf("failed to create download directory: %v", err)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return result, fmt.Errorf("failed to create download directory: %w", err)
 	}
 
-	match, linked, err := linkExistingTrackIfConfigured(downloadPath, customFilename, quality)
+	match, linked, err := linkExistingTrackIfConfigured(dir, filename, quality)
 	if err != nil {
-		if bar != nil {
-			ui.AbortBar(bar)
-		}
-		return err
+		return result, err
 	}
 	if match != nil {
-		if bar != nil {
-			ui.CompleteBar(bar)
-		}
+		result.Path, result.Quality = match.LinkPath, quality
 		if linked {
+			result.Outcome = outcomeLinked
 			ui.SuccessWithIcon("Found existing track, skipping download -> symlinking instead: %s -> %s", match.LinkPath, match.SourcePath)
 		} else {
+			result.Outcome = outcomeExists
 			ui.SuccessWithIcon("Track already exists, skipping download: %s", match.LinkPath)
 		}
-		return nil
+		return result, nil
 	}
 
-	// Create a custom progress callback using mpb bar
-	var progressCallback func(progress float64, downloaded, total int64)
+	var onProgress func(progress float64, downloaded, total int64)
 	if bar != nil {
 		callback := ui.CreateBarCallback(bar)
-		progressCallback = func(_ float64, downloaded, total int64) {
-			callback(downloaded, total)
-		}
+		onProgress = func(_ float64, downloaded, total int64) { callback(downloaded, total) }
 	}
-
-	// Create download options
-	options := download.DownloadTrackOptions{
+	downloaded, err := download.DownloadTrackWithResult(ctx, download.DownloadTrackOptions{
 		SngID:      fmt.Sprint(track.SNG_ID),
 		Quality:    quality,
 		CoverSize:  coverSize,
-		SaveToDir:  downloadPath,
-		Filename:   utils.SanitizeFileName(customFilename),
-		OnProgress: progressCallback,
-	}
-
-	// Execute download
-	_, err = download.DownloadTrack(context.Background(), options)
+		SaveToDir:  dir,
+		Filename:   utils.SanitizeFileName(filename),
+		OnProgress: onProgress,
+	})
 	if err != nil {
-		if bar != nil {
-			ui.AbortBar(bar)
-		}
-		return err
+		return result, err
 	}
 
-	if bar != nil {
-		ui.CompleteBar(bar)
+	result.Path, result.Quality = downloaded.Path, downloaded.Quality
+	switch {
+	case downloaded.Existing:
+		result.Outcome = outcomeExists
+	case downloaded.Quality != quality:
+		result.Outcome = outcomeFormatFallback
+	default:
+		result.Outcome = outcomeDownloaded
 	}
-
-	return nil
-}
-
-// downloadTracksConcurrently downloads multiple tracks concurrently
-func downloadTracksConcurrently(tracks []types.TrackType, downloadPath string, quality int, concurrency int) (succeeded int, failed int) {
-	total := len(tracks)
-	if total == 0 {
-		return 0, 0
-	}
-
-	// Create progress manager
-	pm := ui.NewProgressManager()
-	defer pm.Wait()
-
-	// Channel for work items (just tracks, not bars)
-	workChan := make(chan types.TrackType, total)
-	resultChan := make(chan bool, total)
-
-	// Create wait group
-	var wg sync.WaitGroup
-
-	// Start worker goroutines
-	for i := range concurrency {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-
-			for track := range workChan {
-				// Custom filename for the track: Artist - Title
-				customFilename := fmt.Sprintf("%s - %s", track.ART_NAME, track.SNG_TITLE)
-
-				// Create progress bar for THIS track when worker starts
-				bar := pm.AddDownloadBar(customFilename, 0)
-
-				err := downloadTrackImproved(track, downloadPath, quality, customFilename, bar)
-				if err != nil {
-					resultChan <- false
-				} else {
-					resultChan <- true
-				}
-			}
-		}(i)
-	}
-
-	// Send work to workers (no bars yet)
-	for _, track := range tracks {
-		workChan <- track
-	}
-	close(workChan)
-
-	// Wait for all workers to finish
-	wg.Wait()
-	close(resultChan)
-
-	// Count results
-	for success := range resultChan {
-		if success {
-			succeeded++
-		} else {
-			failed++
-		}
-	}
-
-	return succeeded, failed
-}
-
-// downloadSpotifyTracksConcurrently searches for and downloads Spotify tracks concurrently
-func downloadSpotifyTracksConcurrently(tracks []models.Track, downloadPath string, quality int, concurrency int) (succeeded int, failed int) {
-	total := len(tracks)
-	if total == 0 {
-		return 0, 0
-	}
-
-	// Create progress manager
-	pm := ui.NewProgressManager()
-	defer pm.Wait()
-
-	// Channel for work items (just tracks, not bars)
-	workChan := make(chan models.Track, total)
-	resultChan := make(chan bool, total)
-
-	// Create wait group
-	var wg sync.WaitGroup
-
-	// Mutex for thread-safe error output
-	var outputMux sync.Mutex
-
-	// Start worker goroutines
-	for i := range concurrency {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-
-			for track := range workChan {
-				trackName := fmt.Sprintf("%s by %s", track.Title, joinArtistNames(track.Artists))
-
-				// Create progress bar for THIS track when worker starts
-				bar := pm.AddDownloadBar(trackName, 0)
-
-				// Add a small delay to avoid overwhelming the Deezer API
-				time.Sleep(300 * time.Millisecond)
-
-				deezerTrack, err := api.SearchTrackOnDeezer(&track)
-				if err != nil {
-					outputMux.Lock()
-					ui.ErrorWithIcon("Not found on Deezer: %s", trackName)
-					outputMux.Unlock()
-					ui.AbortBar(bar)
-					resultChan <- false
-					continue
-				}
-
-				// Custom filename for the track: Artist - Title
-				customFilename := fmt.Sprintf("%s - %s", deezerTrack.ART_NAME, deezerTrack.SNG_TITLE)
-
-				err = downloadTrackImproved(deezerTrack, downloadPath, quality, customFilename, bar)
-				if err != nil {
-					outputMux.Lock()
-					ui.ErrorWithIcon("Download failed: %s - %v", customFilename, err)
-					outputMux.Unlock()
-					resultChan <- false
-				} else {
-					resultChan <- true
-				}
-			}
-		}(i)
-	}
-
-	// Send work to workers (no bars yet)
-	for _, track := range tracks {
-		workChan <- track
-	}
-	close(workChan)
-
-	// Wait for all workers to finish
-	wg.Wait()
-	close(resultChan)
-
-	// Count results
-	for success := range resultChan {
-		if success {
-			succeeded++
-		} else {
-			failed++
-		}
-	}
-
-	return succeeded, failed
+	return result, nil
 }

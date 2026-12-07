@@ -2,7 +2,6 @@ package metadata
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -70,7 +69,7 @@ func DownloadAlbumCover(albumPicture string, albumCoverSize int) ([]byte, error)
 	url := albumCoverURL(albumPicture, albumCoverSize)
 	logger.Debug("Downloading album cover from URL: %s", url)
 
-	ctx, cancel := request.APIContext(context.Background())
+	ctx, cancel := request.APIContext(request.BaseContext())
 	defer cancel()
 	resp, err := request.Client.R().SetContext(ctx).Get(url)
 	if err != nil {

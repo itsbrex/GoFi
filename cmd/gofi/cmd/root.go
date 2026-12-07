@@ -53,7 +53,7 @@ You can download tracks, albums, and playlists in different qualities.`,
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		ui.Error("%v", err)
-		os.Exit(1)
+		os.Exit(exitCodeFor(err))
 	}
 }
 

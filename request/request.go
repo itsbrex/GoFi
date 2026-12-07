@@ -49,7 +49,7 @@ func readyForGateway() error {
 // RateLimitError that carries the provider's deadline.
 func send(call func(ctx context.Context) (*resty.Response, error)) (*resty.Response, error) {
 	for attempt := 1; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+		ctx, cancel := APIContext(base())
 		resp, err := call(ctx)
 		cancel()
 		if err != nil {
@@ -68,7 +68,7 @@ func send(call func(ctx context.Context) (*resty.Response, error)) (*resty.Respo
 			return nil, limited
 		}
 		logger.Warn("Provider asked for a pause of %s; waiting once", pause.Round(time.Second))
-		if err := wait(context.Background(), max(pause, 0)); err != nil {
+		if err := wait(base(), max(pause, 0)); err != nil {
 			return nil, err
 		}
 	}

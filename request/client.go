@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/d-fi/GoFi/logger"
@@ -103,6 +104,27 @@ func APIContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(parent, apiTimeout)
 }
 
+// baseContext is the parent of every API call made through this package.
+var baseContext atomic.Pointer[context.Context]
+
+// SetBaseContext makes every later API call end when ctx ends. A command
+// calls it once with its signal context, so that stopping the command also
+// stops a call that is waiting on a silent provider.
+func SetBaseContext(ctx context.Context) {
+	baseContext.Store(&ctx)
+}
+
+// BaseContext returns the context set with SetBaseContext, or a background
+// context when none was set.
+func BaseContext() context.Context { return base() }
+
+func base() context.Context {
+	if ctx := baseContext.Load(); ctx != nil {
+		return *ctx
+	}
+	return context.Background()
+}
+
 // isDeezerHost reports whether host is deezer.com or one of its subdomains.
 func isDeezerHost(host string) bool {
 	return host == "deezer.com" || strings.HasSuffix(host, ".deezer.com")
@@ -188,7 +210,7 @@ func ping(arl string) (string, error) {
 		return "", fmt.Errorf("invalid arl, length should be long enough; you have provided %d characters", len(arl))
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	ctx, cancel := APIContext(base())
 	defer cancel()
 	resp, err := Client.R().
 		SetContext(ctx).

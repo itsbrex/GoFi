@@ -17,6 +17,7 @@ import (
 
 	"github.com/d-fi/GoFi/download"
 	"github.com/d-fi/GoFi/internal/auth"
+	"github.com/d-fi/GoFi/internal/services/spotify"
 	"github.com/d-fi/GoFi/request"
 	spotifyapi "github.com/zmb3/spotify/v2"
 	"golang.org/x/oauth2"
@@ -114,7 +115,7 @@ func Classify(err error) Class {
 	if errors.As(err, &explicit) {
 		return explicit.Class
 	}
-	if errors.Is(err, request.ErrAuthRequired) || errors.Is(err, auth.ErrSessionInvalid) {
+	if errors.Is(err, request.ErrAuthRequired) || errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, spotify.ErrNoToken) {
 		return AuthRequired
 	}
 	var limited *request.RateLimitError
@@ -225,7 +226,7 @@ func ProviderOf(err error) string {
 	}
 	var api spotifyapi.Error
 	var retrieve *oauth2.RetrieveError
-	if errors.As(err, &api) || errors.As(err, &retrieve) {
+	if errors.As(err, &api) || errors.As(err, &retrieve) || errors.Is(err, spotify.ErrNoToken) {
 		return "spotify"
 	}
 	return ""

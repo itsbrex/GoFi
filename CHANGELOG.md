@@ -6,6 +6,8 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Added
 
+- **Exit codes that name the problem**: 10 sign-in required, 11 format or capability unavailable, 12 network, 13 rate limited, 14 provider error, 15 configuration, 20 interrupted, 21 some tracks failed, 130 stopped by a signal. Any non-zero code is still a failure.
+- **`gofi download --result-json FILE`** writes one outcome per track, the exit code, the provider that needs a sign-in and a provider deadline (`retry_after_at`) in one atomic step at exit.
 - **AGENTS.md** as the canonical agent guide; `CLAUDE.md` reduced to a `@AGENTS.md` shim so Claude Code's auto-discovery still works while making the doc agent-agnostic (Codex, Cursor, etc.).
 - **Spotify integration** — OAuth2 flow, URL parsing for tracks/albums/playlists, and Spotify→Deezer content matching so Spotify URLs download via the Deezer pipeline. Tokens stored at `~/.config/gofi/spotify_token.json`.
 - **Automatic Deezer ARL authentication** — extracts the ARL token from local browser cookies (Chrome, Firefox, Edge, Arc, Comet). No more manual `DEEZER_ARL` environment variable.
@@ -37,6 +39,9 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Fixed
 
+- **A track whose lookup failed is now counted as failed.** Albums and playlists used to drop it and could still print "All downloads completed successfully" with exit code 0. Lookups now run inside the workers.
+- **Network trouble is no longer reported as "sign in again".** A Spotify timeout, a Deezer check that cannot reach Deezer and a failed Deezer search each say what happened. `gofi auth deezer` leaves the saved session unchanged unless Deezer itself rejected it.
+- **One Ctrl-C or SIGTERM stops the whole run.** Signal handling used to be per track, so the remaining tracks kept downloading. A sign-in error, a provider deadline and a network outage also stop the batch at once, with one message.
 - **Starting the program no longer contacts Deezer.** Loading the request package used to ping Deezer whenever `DEEZER_ARL` was exported, even for `--version` and `--help` (four attempts and about nine seconds when offline). A session is now started on first use.
 - **Concurrent first calls share one session start**, and a failed start is not repeated for 30 seconds instead of once per request.
 - **A sign-in error from Deezer is now a typed error** (`request.ErrAuthRequired`). After the first one, later gateway calls fail at once without contacting Deezer, so a playlist no longer asks again for every remaining track.

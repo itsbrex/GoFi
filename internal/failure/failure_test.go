@@ -16,6 +16,7 @@ import (
 	"github.com/d-fi/GoFi/download"
 	"github.com/d-fi/GoFi/internal/auth"
 	"github.com/d-fi/GoFi/internal/safefile"
+	"github.com/d-fi/GoFi/internal/services/spotify"
 	"github.com/d-fi/GoFi/request"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -112,6 +113,7 @@ func TestClassifyTable(t *testing.T) {
 		{"deezer check: server error", wrap(&auth.CheckStatusError{Status: 503}), Provider},
 		{"deezer check: firewall page", wrap(&auth.CheckStatusError{Status: 403}), Provider},
 		{"deezer check: rate limit", wrap(&auth.CheckStatusError{Status: 429, RetryAfter: "600"}), RateLimited},
+		{"no stored spotify sign-in", wrap(fmt.Errorf("%w (run 'gofi auth spotify')", spotify.ErrNoToken)), AuthRequired},
 		{"anything else", errors.New("something odd"), Other},
 		{"explicit class wins", wrap(&Error{Class: Configuration, Err: context.DeadlineExceeded}), Configuration},
 	}
@@ -135,6 +137,7 @@ func TestProviderIsReadFromTheError(t *testing.T) {
 	assert.Equal(t, "spotify", ProviderOf(&Error{Class: AuthRequired, Provider: "spotify", Err: errors.New("no token")}))
 	assert.Equal(t, "deezer", ProviderOf(fmt.Errorf("x: %w", auth.ErrSessionInvalid)))
 	assert.Equal(t, "deezer", ProviderOf(fmt.Errorf("x: %w", &auth.CheckStatusError{Status: 503})))
+	assert.Equal(t, "spotify", ProviderOf(fmt.Errorf("x: %w", spotify.ErrNoToken)))
 	assert.Empty(t, ProviderOf(errors.New("plain")))
 }
 

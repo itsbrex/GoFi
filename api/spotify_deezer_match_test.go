@@ -191,6 +191,24 @@ func TestSearchTrackOnDeezerPreservesSearchError(t *testing.T) {
 	require.ErrorContains(t, err, "failed to search for track: API error: SEARCH_UNAVAILABLE")
 }
 
+// "Deezer does not have it" and "Deezer could not be asked" are different
+// answers. Only the first one is ErrNoMatch.
+func TestSearchTrackOnDeezerTellsNoMatchFromAFailedSearch(t *testing.T) {
+	mockSpotifyMatchRequests(t, func(req *http.Request) any {
+		return spotifyMatchResponse(map[string]any{"TRACK": map[string]any{"data": []any{}}})
+	})
+	_, err := SearchTrackOnDeezer(&models.Track{Title: "Nobody has this", Artists: []models.Artist{{Name: "Nobody"}}})
+	require.ErrorIs(t, err, ErrNoMatch)
+	require.ErrorContains(t, err, "no matching tracks found on Deezer")
+
+	mockSpotifyMatchRequests(t, func(req *http.Request) any {
+		return map[string]any{"error": "SEARCH_UNAVAILABLE"}
+	})
+	_, err = SearchTrackOnDeezer(&models.Track{Title: "Search service failure"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoMatch)
+}
+
 func TestSearchTrackOnDeezerRejectsNil(t *testing.T) {
 	_, err := SearchTrackOnDeezer(nil)
 	require.ErrorContains(t, err, "cannot search for nil track")
