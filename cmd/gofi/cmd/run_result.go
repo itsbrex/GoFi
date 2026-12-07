@@ -85,10 +85,15 @@ type run struct {
 	stopErr error
 	// networkFailures counts network failures with no success in between.
 	networkFailures int
+	// index finds tracks that already exist elsewhere, with one walk per folder.
+	index *existingIndex
 }
 
 func newRun(source string, requestedQuality int) *run {
-	return &run{result: runResult{Schema: resultSchema, Source: source, RequestedQuality: requestedQuality, Tracks: []trackResult{}}}
+	return &run{
+		result: runResult{Schema: resultSchema, Source: source, RequestedQuality: requestedQuality, Tracks: []trackResult{}},
+		index:  newExistingIndex(),
+	}
 }
 
 func (r *run) setKind(kind string) {
