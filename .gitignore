@@ -32,3 +32,32 @@ d-fi.config.json
 # Default download output
 /Music/
 /Playlist/
+
+# Credentials and local configuration
+.env
+*.env
+
+# Local binaries and download output
+/gofi
+downloads/
+codedb.snapshot
+
+# Session history, transcripts and agent scratch. Never commit these;
+# scripts/check_hygiene.py fails the build if one is tracked.
+.specstory/
+.remember/
+.superpowers/
+.playwright-mcp/
+chat-logs/
+transcripts/
+.claude/plans/
+.claude/projects/
+.claude/settings.local.json
+.codex/sessions/
+
+# Plugin release archives
+plugins/*/artifacts/
+
+# Python bytecode from the helper scripts
+__pycache__/
+*.pyc
