@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -19,8 +20,15 @@ func resolveDeezerARL(
 	fromBrowser func() (string, string, error),
 ) (string, string, bool, error) {
 	if !force && existingARL != "" {
-		if err := validate(existingARL); err == nil {
+		err := validate(existingARL)
+		if err == nil {
 			return existingARL, "configured .env", true, nil
+		}
+		// Only an answer from Deezer may call the saved session invalid. When
+		// the check could not reach Deezer the session may be perfectly good:
+		// leave it alone and do not search browsers for a replacement.
+		if !errors.Is(err, auth.ErrSessionInvalid) {
+			return "", "", false, fmt.Errorf("could not check the saved Deezer session; it was left unchanged: %w", err)
 		}
 	}
 

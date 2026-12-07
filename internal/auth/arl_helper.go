@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,24 @@ import (
 )
 
 const deezerUserDataURL = "https://www.deezer.com/ajax/gw-light.php"
+
+// ErrSessionInvalid means Deezer answered and does not accept the session, or
+// the token is malformed. Only this error justifies replacing a saved session.
+// Any other failure of a check means "could not ask": the saved session may be
+// fine and must be left unchanged.
+var ErrSessionInvalid = errors.New("deezer session is not valid")
+
+// CheckStatusError reports that the check got an HTTP error instead of an
+// answer, for example a server error, a rate limit or a firewall page.
+type CheckStatusError struct {
+	Status int
+	// RetryAfter is the raw Retry-After header, when the provider sent one.
+	RetryAfter string
+}
+
+func (e *CheckStatusError) Error() string {
+	return fmt.Sprintf("validate Deezer ARL: unexpected HTTP status %d %s", e.Status, http.StatusText(e.Status))
+}
 
 type deezerARLValidationResponse struct {
 	Error   json.RawMessage `json:"error"`
@@ -92,7 +111,7 @@ func ValidateARLSession(ctx context.Context, arl string) error {
 func validateDeezerARLWithClient(ctx context.Context, client *http.Client, endpoint, arl string) error {
 	arl = cleanARLToken(arl)
 	if err := ValidateARLToken(arl); err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSessionInvalid, err)
 	}
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -113,7 +132,7 @@ func validateDeezerARLWithClient(ctx context.Context, client *http.Client, endpo
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("validate Deezer ARL: unexpected HTTP status %s", response.Status)
+		return &CheckStatusError{Status: response.StatusCode, RetryAfter: response.Header.Get("Retry-After")}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, 2<<20))
@@ -131,15 +150,15 @@ func validateDeezerARLResponse(body []byte) error {
 
 	providerError := strings.TrimSpace(string(response.Error))
 	if providerError != "" && providerError != "null" && providerError != "[]" && providerError != "{}" {
-		return fmt.Errorf("deezer rejected ARL: %s", providerError)
+		return fmt.Errorf("%w: deezer rejected ARL: %s", ErrSessionInvalid, providerError)
 	}
 
 	userID := strings.Trim(strings.TrimSpace(string(response.Results.User.UserID)), `"`)
 	if userID == "" || userID == "0" || userID == "null" {
-		return fmt.Errorf("deezer ARL resolved to an anonymous session")
+		return fmt.Errorf("%w: deezer ARL resolved to an anonymous session", ErrSessionInvalid)
 	}
 	if strings.TrimSpace(response.Results.User.Options.LicenseToken) == "" {
-		return fmt.Errorf("deezer authenticated session is missing a license token")
+		return fmt.Errorf("%w: deezer authenticated session is missing a license token", ErrSessionInvalid)
 	}
 	return nil
 }
