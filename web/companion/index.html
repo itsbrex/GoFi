@@ -28,6 +28,7 @@
         <div class="link-input"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 4-4m-6 8-2 2a4 4 0 0 1-6-6l5-5a4 4 0 0 1 6 0m2-1 2-2a4 4 0 0 1 6 6l-5 5a4 4 0 0 1-6 0" transform="translate(1 0)"/></svg><input id="sourceURL" name="url" type="url" placeholder="Paste a music link" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" required aria-describedby="sourceHelp"><button type="button" class="paste" id="pasteButton">Paste</button></div>
         <div class="form-bottom"><p id="sourceHelp">Tracks, albums &amp; playlists</p><button class="primary" id="previewButton" type="submit">Preview <span aria-hidden="true">↗</span></button></div>
         <p id="formMessage" class="message" role="status" hidden></p>
+        <button type="button" class="secondary" id="keepLink" hidden>Save for later</button>
       </form>
       <section id="preview" class="preview" hidden aria-labelledby="previewTitle">
         <div class="preview-summary"><img id="previewArt" class="cover preview-cover" src="/icon.svg" alt="" referrerpolicy="no-referrer"><div class="preview-text"><p class="eyebrow" id="previewKind"></p><h2 id="previewTitle"></h2><p id="previewArtist"></p><p id="previewMeta" class="muted"></p></div><button id="downloadButton" class="primary" type="button">Save to iCloud <span aria-hidden="true">↓</span></button></div>

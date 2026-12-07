@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -124,14 +125,19 @@ func TestFI20ThreeJobsWaitOutAProviderDeadlineAcrossARestart(t *testing.T) {
 		}
 	}
 	// quiet lets the time pass, five minutes at a step. At every step the page
-	// loads and the worker looks. Deezer must not hear a thing.
+	// loads, previews a Deezer link by itself, and the worker looks. Deezer
+	// must not hear a thing.
 	quiet := func(to, deadline time.Time) {
 		t.Helper()
-		asked, ran := deezerAsks(w), len(w.runs)
+		asked, ran, previews := deezerAsks(w), len(w.runs), 0
+		w.s.getJSON = func(context.Context, string, string) (map[string]any, error) { previews++; return deezerSong, nil }
 		for {
 			w.status()
+			if r := askPreview(w, deezer(9)); r.Code != 429 {
+				t.Fatalf("%v after noon a preview of a Deezer link is answered %d %s", w.at.Sub(noon), r.Code, r.Body.String())
+			}
 			w.work()
-			same(t, "what reached Deezer by "+w.at.Sub(noon).String()+" (helper runs, gofi runs)", []int{deezerAsks(w), len(w.runs)}, []int{asked, ran})
+			same(t, "what reached Deezer by "+w.at.Sub(noon).String()+" (helper runs, gofi runs, preview requests)", []int{deezerAsks(w), len(w.runs), previews}, []int{asked, ran, 0})
 			held(deadline)
 			if !w.at.Before(to) {
 				return

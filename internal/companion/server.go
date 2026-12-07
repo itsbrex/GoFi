@@ -210,12 +210,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !decode(w, r, &input) {
 			return
 		}
-		p, e := s.preview(r.Context(), input.URL)
-		if e != nil {
-			fail(w, e.Error())
+		if _, e := parseSource(input.URL); e != nil {
+			reject(w, e.Error())
 			return
 		}
-		respond(w, 200, p)
+		p, e := s.preview(r.Context(), input.URL)
+		var wait *providerWait
+		var item never
+		switch {
+		case errors.As(e, &wait):
+			respond(w, 429, map[string]any{"error": wait.text, "code": "provider_wait", "retry_at": wait.until})
+		case errors.As(e, &item):
+			reject(w, e.Error())
+		case e != nil:
+			fail(w, e.Error())
+		default:
+			respond(w, 200, p)
+		}
 	case r.Method == "POST" && r.URL.Path == "/api/jobs":
 		s.enqueue(w, r)
 	case r.Method == "GET" && r.URL.Path == "/api/jobs":
@@ -249,6 +260,12 @@ func respond(w http.ResponseWriter, status int, value any) {
 }
 func fail(w http.ResponseWriter, message string) {
 	respond(w, 422, map[string]string{"error": message})
+}
+
+// reject refuses a request that can never be taken as it is. The code tells
+// the page not to keep it for a later try.
+func reject(w http.ResponseWriter, message string) {
+	respond(w, 422, map[string]string{"error": message, "code": "rejected"})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(r.Body)

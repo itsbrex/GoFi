@@ -172,7 +172,8 @@ func TestAWaitingJobSavedWithoutItsGateIsSimplyTriedAgain(t *testing.T) {
 			restarted.mu.Lock()
 			j, _ := restarted.next()
 			restarted.mu.Unlock()
-			if j == nil || j.Status != "retry_wait" {
+			// No gate holds it: it is in the queue again and it is the next to run.
+			if j == nil || j.Status != "queued" {
 				t.Fatalf("the job was not picked up: %+v", j)
 			}
 		})
