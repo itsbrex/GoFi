@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -187,7 +186,7 @@ func (r *run) downloadResolvedTrack(ctx context.Context, track types.TrackType, 
 		seed:    trackResultFor(track),
 		resolve: func(context.Context) (types.TrackType, error) { return track, nil },
 	}
-	r.downloadBatch(ctx, []batchJob{job}, filepath.Join(downloadPath, track.ART_NAME), quality, 1, r.fetchTrack)
+	r.downloadBatch(ctx, []batchJob{job}, downloadPath, track.ART_NAME, quality, 1, r.fetchTrack)
 }
 
 // handleSpotifyTrack handles downloading a single Spotify track.
@@ -271,7 +270,7 @@ func (r *run) handleSpotifyAlbum(ctx context.Context, spotifyService *spotify.Sp
 			return fmt.Errorf("failed to search Deezer for the album: %w", err)
 		}
 		ui.WarningWithIcon("Could not find album on Deezer. Trying to match individual tracks...")
-		r.downloadSpotifyTracks(ctx, tracks, downloadPath, quality, concurrency)
+		r.downloadSpotifyTracks(ctx, tracks, downloadPath, "", quality, concurrency)
 		return nil
 	}
 	fmt.Println(ui.SuccessString("✓"))
@@ -281,7 +280,7 @@ func (r *run) handleSpotifyAlbum(ctx context.Context, spotifyService *spotify.Sp
 		ui.ErrorWithIcon("Failed to get album tracks from Deezer: %v", err)
 		return fmt.Errorf("failed to get album tracks from Deezer: %w", err)
 	}
-	r.downloadDeezerTracks(ctx, albumTracks.Data, filepath.Join(downloadPath, deezerAlbum.ALB_TITLE), quality, concurrency)
+	r.downloadDeezerTracks(ctx, albumTracks.Data, downloadPath, deezerAlbum.ALB_TITLE, quality, concurrency)
 	return nil
 }
 
@@ -312,7 +311,7 @@ func (r *run) handleDeezerAlbum(ctx context.Context, id string, downloadPath str
 	printQuality(quality)
 	fmt.Println()
 
-	r.downloadDeezerTracks(ctx, albumTracks.Data, filepath.Join(downloadPath, album.ALB_TITLE), quality, concurrency)
+	r.downloadDeezerTracks(ctx, albumTracks.Data, downloadPath, album.ALB_TITLE, quality, concurrency)
 	return nil
 }
 
@@ -339,7 +338,7 @@ func (r *run) handleSpotifyPlaylist(ctx context.Context, spotifyService *spotify
 	printQuality(quality)
 	fmt.Println()
 
-	r.downloadSpotifyTracks(ctx, tracks, filepath.Join(downloadPath, playlist.Title), quality, concurrency)
+	r.downloadSpotifyTracks(ctx, tracks, downloadPath, playlist.Title, quality, concurrency)
 	return nil
 }
 
@@ -369,14 +368,15 @@ func (r *run) handleDeezerPlaylist(ctx context.Context, id string, downloadPath 
 	printQuality(quality)
 	fmt.Println()
 
-	r.downloadDeezerTracks(ctx, tracks.Data, filepath.Join(downloadPath, playlist.Title), quality, concurrency)
+	r.downloadDeezerTracks(ctx, tracks.Data, downloadPath, playlist.Title, quality, concurrency)
 	return nil
 }
 
-// downloadDeezerTracks downloads a list of Deezer tracks into dir. The full
-// track info is looked up inside the workers, so the first transfer starts at
-// once and a failed lookup is a failed track, never a dropped one.
-func (r *run) downloadDeezerTracks(ctx context.Context, tracks []types.TrackType, dir string, quality int, concurrency int) {
+// downloadDeezerTracks downloads a list of Deezer tracks into the folder for
+// name inside base. The full track info is looked up inside the workers, so the
+// first transfer starts at once and a failed lookup is a failed track, never a
+// dropped one.
+func (r *run) downloadDeezerTracks(ctx context.Context, tracks []types.TrackType, base, name string, quality int, concurrency int) {
 	ui.InfoWithIcon("Starting download of %d tracks with %d concurrent downloads...", len(tracks), concurrency)
 	fmt.Println()
 
@@ -389,12 +389,13 @@ func (r *run) downloadDeezerTracks(ctx context.Context, tracks []types.TrackType
 			resolve: func(context.Context) (types.TrackType, error) { return api.GetTrackInfo(id) },
 		})
 	}
-	r.downloadBatch(ctx, jobs, dir, quality, concurrency, r.fetchTrack)
+	r.downloadBatch(ctx, jobs, base, name, quality, concurrency, r.fetchTrack)
 	r.printSummary()
 }
 
-// downloadSpotifyTracks matches each Spotify track on Deezer and downloads it.
-func (r *run) downloadSpotifyTracks(ctx context.Context, tracks []models.Track, dir string, quality int, concurrency int) {
+// downloadSpotifyTracks matches each Spotify track on Deezer and downloads it
+// into the folder for name inside base.
+func (r *run) downloadSpotifyTracks(ctx context.Context, tracks []models.Track, base, name string, quality int, concurrency int) {
 	ui.InfoWithIcon("Matching %d tracks from Spotify to Deezer with %d concurrent downloads...", len(tracks), concurrency)
 	fmt.Println()
 
@@ -414,7 +415,7 @@ func (r *run) downloadSpotifyTracks(ctx context.Context, tracks []models.Track, 
 			},
 		})
 	}
-	r.downloadBatch(ctx, jobs, dir, quality, concurrency, r.fetchTrack)
+	r.downloadBatch(ctx, jobs, base, name, quality, concurrency, r.fetchTrack)
 	r.printSummary()
 }
 

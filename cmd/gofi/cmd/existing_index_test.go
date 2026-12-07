@@ -207,7 +207,7 @@ func TestBatchStartsTransferringBeforeAllLookupsAreDone(t *testing.T) {
 	}
 	r := newRun("https://www.deezer.com/album/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(tracks), t.TempDir(), 9, 5, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(tracks), t.TempDir(), "", 9, 5, fake.fetchTrack)
 
 	assert.Less(t, firstTransfer, 500*time.Millisecond, "sequential lookups would take %s before the first byte", tracks*lookupDelay)
 	assert.LessOrEqual(t, lookupsBeforeFirstTransfer, 5, "only the workers' own lookups may come before the first transfer")

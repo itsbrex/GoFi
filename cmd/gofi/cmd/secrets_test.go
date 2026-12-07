@@ -29,7 +29,7 @@ func TestAFailedTrackShowsNoSecretPartOfALink(t *testing.T) {
 	os.Stdout, os.Stderr = write, write
 	shown := make(chan []byte)
 	go func() { text, _ := io.ReadAll(read); shown <- text }()
-	r.downloadBatch(context.Background(), fake.jobs(1), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(1), t.TempDir(), "", 9, 1, fake.fetchTrack)
 	os.Stdout, os.Stderr = out, errOut
 	write.Close()
 	screen := string(<-shown)

@@ -27,7 +27,7 @@ func TestFI11ABatchStopsOnAFullDiskAndTheResultFileSaysSo(t *testing.T) {
 			}}
 			r := newRun("https://www.deezer.com/playlist/1", 9)
 
-			r.downloadBatch(context.Background(), fake.jobs(20), t.TempDir(), 9, 1, fake.fetchTrack)
+			r.downloadBatch(context.Background(), fake.jobs(20), t.TempDir(), "", 9, 1, fake.fetchTrack)
 			code := r.finish(nil, false)
 			path := filepath.Join(t.TempDir(), "result.json")
 			require.NoError(t, r.write(path))

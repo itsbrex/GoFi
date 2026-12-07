@@ -3,12 +3,15 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/d-fi/GoFi/internal/failure"
 	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/d-fi/GoFi/types"
+	"github.com/d-fi/GoFi/utils"
 	"github.com/vbauerster/mpb/v8"
 )
 
@@ -25,6 +28,17 @@ type batchJob struct {
 	resolve func(ctx context.Context) (types.TrackType, error)
 }
 
+// folderFor returns the folder inside base for something a provider named: an
+// artist, an album or a playlist. The name is not ours: one that would lead
+// out of base is used as one plain folder name instead.
+func folderFor(base, name string) string {
+	dir := filepath.Join(base, name)
+	if rel, err := filepath.Rel(base, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return dir
+	}
+	return filepath.Join(base, utils.SanitizeFileName(name))
+}
+
 // trackFetcher makes one resolved track present in dir.
 type trackFetcher func(ctx context.Context, track types.TrackType, dir string, quality int, bar *mpb.Bar) (trackResult, error)
 
@@ -34,10 +48,13 @@ type trackFetcher func(ctx context.Context, track types.TrackType, dir string, q
 // The batch stops early, starting no further track, when ctx ends (a signal),
 // when a provider demands a sign-in, when a provider sets a deadline, or when
 // the network stays down. Tracks that did not finish are recorded as interrupted.
-func (r *run) downloadBatch(ctx context.Context, jobs []batchJob, dir string, quality, concurrency int, fetch trackFetcher) {
+//
+// The files go into the folder for name inside base. name may be empty.
+func (r *run) downloadBatch(ctx context.Context, jobs []batchJob, base, name string, quality, concurrency int, fetch trackFetcher) {
 	if len(jobs) == 0 {
 		return
 	}
+	dir := folderFor(base, name)
 	batchCtx, stopBatch := context.WithCancelCause(ctx)
 	defer stopBatch(nil)
 
