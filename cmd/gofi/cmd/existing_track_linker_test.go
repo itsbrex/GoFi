@@ -1,9 +1,12 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/d-fi/GoFi/internal/safefile"
 )
 
 func TestFindExistingTrackFileSkipsBrokenSymlinkAndSearchesRecursively(t *testing.T) {
@@ -125,6 +128,108 @@ func TestLinkExistingTrackIfConfiguredReportsExistingDestination(t *testing.T) {
 			t.Fatalf("match = %+v, want existing path %q", match, existingPath)
 		}
 	})
+}
+
+func TestLinkExistingTrackIfConfiguredFailsOnADanglingDestinationLink(t *testing.T) {
+	withSymlinkGlobals(t, func(tmp string) {
+		destinationDir := filepath.Join(tmp, "tracks")
+		linkPath := filepath.Join(destinationDir, "Artist - Song.flac")
+		target := filepath.Join(tmp, "library", "gone.flac")
+		if err := os.MkdirAll(destinationDir, 0755); err != nil {
+			t.Fatalf("failed to create destination dir: %v", err)
+		}
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatalf("failed to create dangling link: %v", err)
+		}
+
+		match, linked, err := linkExistingTrackIfConfigured(destinationDir, "Artist - Song", 9)
+
+		var broken *safefile.BrokenError
+		if !errors.As(err, &broken) || broken.Path != linkPath {
+			t.Fatalf("error = %v, want a broken-file error for %s", err, linkPath)
+		}
+		if match != nil || linked {
+			t.Fatalf("a dangling link must not count as an existing track, got match=%v linked=%v", match, linked)
+		}
+		if got, err := os.Readlink(linkPath); err != nil || got != target {
+			t.Fatalf("link = %q, %v; want it untouched (%q)", got, err, target)
+		}
+	})
+}
+
+func TestLinkExistingTrackIfConfiguredTreatsAnEmptyDestinationAsMissing(t *testing.T) {
+	withSymlinkGlobals(t, func(tmp string) {
+		destinationDir := filepath.Join(tmp, "tracks")
+		if err := os.MkdirAll(destinationDir, 0755); err != nil {
+			t.Fatalf("failed to create destination dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destinationDir, "Artist - Song.flac"), nil, 0644); err != nil {
+			t.Fatalf("failed to write empty file: %v", err)
+		}
+
+		match, linked, err := linkExistingTrackIfConfigured(destinationDir, "Artist - Song", 9)
+
+		if err != nil || match != nil || linked {
+			t.Fatalf("an empty file must be downloaded again, got match=%v linked=%v err=%v", match, linked, err)
+		}
+	})
+}
+
+func TestLinkExistingTrackIfConfiguredReplacesAnEmptyDestinationWithALink(t *testing.T) {
+	withSymlinkGlobals(t, func(tmp string) {
+		symlinkExisting = true
+		trackOutputPath = filepath.Join(tmp, "tracks")
+		destinationDir := filepath.Join(tmp, "playlist")
+		sourcePath := filepath.Join(trackOutputPath, "Artist - Song.flac")
+		linkPath := filepath.Join(destinationDir, "Artist - Song.flac")
+		for _, dir := range []string{trackOutputPath, destinationDir} {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				t.Fatalf("failed to create dir: %v", err)
+			}
+		}
+		if err := os.WriteFile(sourcePath, []byte("audio"), 0644); err != nil {
+			t.Fatalf("failed to write source file: %v", err)
+		}
+		if err := os.WriteFile(linkPath, nil, 0644); err != nil {
+			t.Fatalf("failed to write empty file: %v", err)
+		}
+
+		match, linked, err := linkExistingTrackIfConfigured(destinationDir, "Artist - Song", 9)
+
+		if err != nil || match == nil || !linked {
+			t.Fatalf("expected a new link, got match=%v linked=%v err=%v", match, linked, err)
+		}
+		if got, err := os.Readlink(linkPath); err != nil || got != sourcePath {
+			t.Fatalf("link = %q, %v; want %q", got, err, sourcePath)
+		}
+	})
+}
+
+func TestFindExistingTrackFileSkipsEmptyCandidates(t *testing.T) {
+	t.Parallel()
+
+	tempDir := t.TempDir()
+	emptyRoot := filepath.Join(tempDir, "a-empty")
+	validRoot := filepath.Join(tempDir, "b-valid")
+	filename := "Artist - Track.flac"
+	for _, dir := range []string{emptyRoot, validRoot} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("create root: %v", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(emptyRoot, filename), nil, 0644); err != nil {
+		t.Fatalf("write empty candidate: %v", err)
+	}
+	validPath := filepath.Join(validRoot, filename)
+	if err := os.WriteFile(validPath, []byte("flac fixture"), 0644); err != nil {
+		t.Fatalf("write valid candidate: %v", err)
+	}
+
+	found, err := findExistingTrackFile(filepath.Join(tempDir, "dest", filename), filename, []string{emptyRoot, validRoot})
+
+	if err != nil || found != validPath {
+		t.Fatalf("findExistingTrackFile() = %q, %v; want %q", found, err, validPath)
+	}
 }
 
 func withSymlinkGlobals(t *testing.T, fn func(tmp string)) {

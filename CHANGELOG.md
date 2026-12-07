@@ -33,6 +33,8 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Fixed
 
+- **Killed or interrupted downloads** no longer leave a partial or still-encrypted file at the final name. Both CLIs write to a hidden temporary file beside the destination and rename it only when the track is complete and tagged. Temporary files left by a hard kill are removed after a day.
+- **A link that leads nowhere or an empty file** is no longer counted as an existing track. A broken link fails that track and is left untouched; an empty file is downloaded again.
 - **Tracks Deezer only has as MP3** no longer fail with `lookup e-cdns-proxy-N.dzcdn.net: no such host`. An empty `get_url` media list is now a typed `FormatUnavailable` error, the dead legacy CDN is skipped for it, and `download.DownloadTrack` steps down FLAC → MP3 320 → MP3 128 (also on `WrongLicense`), logging a warning and saving with the extension of the quality that actually resolved. When the legacy CDN fallback does fail, the media-API error is reported instead of the DNS noise.
 - **Interrupted audio downloads** now retry the full stream up to three times after connection resets, short reads, timeouts, or transient HTTP errors. Each retry discards partial bytes; cancellation, permanent HTTP errors, and disk failures stop immediately, and failed downloads remove incomplete files.
 - **`download/download.go` timestamp side effects** — the old skip-existing path called `os.Chtimes` on every cache hit, modifying access/modification times even when no work was done. Now a hit returns the path with no side effects.

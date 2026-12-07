@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/d-fi/GoFi/internal/safefile"
 	"github.com/d-fi/GoFi/utils"
 )
 
@@ -22,10 +23,17 @@ func linkExistingTrackIfConfigured(destinationDir string, customFilename string,
 	}
 
 	linkPath := filepath.Join(destinationDir, fmt.Sprintf("%s.%s", utils.SanitizeFileName(customFilename), ext))
-	if _, err := os.Lstat(linkPath); err == nil {
-		return &existingTrackMatch{SourcePath: linkPath, LinkPath: linkPath}, false, nil
-	} else if !os.IsNotExist(err) {
+	// Only a complete file counts as "already there". An empty file is treated
+	// as missing; a link that leads nowhere fails the track and stays untouched.
+	state, err := safefile.Inspect(linkPath)
+	if err != nil {
 		return nil, false, fmt.Errorf("failed to inspect destination %q: %w", linkPath, err)
+	}
+	switch state {
+	case safefile.Complete:
+		return &existingTrackMatch{SourcePath: linkPath, LinkPath: linkPath}, false, nil
+	case safefile.Broken:
+		return nil, false, &safefile.BrokenError{Path: linkPath}
 	}
 
 	if !symlinkExisting {
@@ -42,6 +50,12 @@ func linkExistingTrackIfConfigured(destinationDir string, customFilename string,
 
 	if err := os.MkdirAll(destinationDir, 0755); err != nil {
 		return nil, false, fmt.Errorf("failed to create symlink destination directory %q: %w", destinationDir, err)
+	}
+	if state == safefile.Empty {
+		// The empty file holds nothing; make room for the link.
+		if err := os.Remove(linkPath); err != nil {
+			return nil, false, fmt.Errorf("failed to replace empty file %q: %w", linkPath, err)
+		}
 	}
 	if err := os.Symlink(sourcePath, linkPath); err != nil {
 		return nil, false, fmt.Errorf("failed to symlink existing track %q -> %q: %w", linkPath, sourcePath, err)
@@ -74,7 +88,7 @@ func findExistingTrackFile(destinationPath string, filename string, roots []stri
 				return nil
 			}
 			candidateInfo, err := os.Stat(path)
-			if err != nil || !candidateInfo.Mode().IsRegular() {
+			if err != nil || !candidateInfo.Mode().IsRegular() || candidateInfo.Size() == 0 {
 				return nil
 			}
 

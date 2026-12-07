@@ -13,6 +13,7 @@ import (
 
 	"github.com/d-fi/GoFi/decrypt"
 	"github.com/d-fi/GoFi/download"
+	"github.com/d-fi/GoFi/internal/safefile"
 	"github.com/d-fi/GoFi/metadata"
 	"github.com/d-fi/GoFi/types"
 )
@@ -65,7 +66,11 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 	}
 
 	savePath := SaveLayout(track, options.Info, options.Path, options.TrackNumber, options.TotalTracks) + ext
-	if _, err := os.Stat(savePath); err == nil {
+	exists, err := existingTrack(savePath)
+	if err != nil {
+		return "", err
+	}
+	if exists {
 		if options.shouldSaveCoverFile(savePath) && os.Getenv("SIMULATE") == "" && metadata.ShouldSaveCoverFile(options.CoverMode) {
 			if _, err := metadata.SaveAlbumCoverFile(coverFileDir(savePath, options.Path), options.CoverFileName, track.ALB_PICTURE, coverSize); err != nil {
 				return "", err
@@ -169,10 +174,7 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		options.Hooks.Status("Saving " + track.SNG_TITLE + " by " + track.ART_NAME)
 	}
 	if os.Getenv("SIMULATE") == "" {
-		if err := os.MkdirAll(filepath.Dir(savePath), 0755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(savePath, tagged, 0644); err != nil {
+		if err := saveTrackFile(savePath, tagged); err != nil {
 			return "", err
 		}
 		if options.shouldSaveCoverFile(savePath) && metadata.ShouldSaveCoverFile(options.CoverMode) {
@@ -190,6 +192,32 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		options.Hooks.Done(track, savePath, options.IsFallback, options.IsQualityFallback, label)
 	}
 	return savePath, nil
+}
+
+// existingTrack reports whether savePath already holds a complete track. A
+// zero-byte file is not a track and is downloaded again. A link that leads
+// nowhere is an error: it is left untouched and the track fails.
+func existingTrack(savePath string) (bool, error) {
+	state, err := safefile.Inspect(savePath)
+	if err != nil {
+		return false, err
+	}
+	switch state {
+	case safefile.Complete:
+		return true, nil
+	case safefile.Broken:
+		return false, &safefile.BrokenError{Path: savePath}
+	}
+	return false, nil
+}
+
+// saveTrackFile writes a finished track so that savePath never holds partial
+// content, even if the process is killed while writing.
+func saveTrackFile(savePath string, tagged []byte) error {
+	if err := os.MkdirAll(filepath.Dir(savePath), 0755); err != nil {
+		return err
+	}
+	return safefile.WriteFile(savePath, tagged)
 }
 
 func (options *DownloadTrackOptions) tryQualityFallback(quality int) bool {
