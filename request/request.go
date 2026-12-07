@@ -1,16 +1,17 @@
 package request
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/d-fi/GoFi/logger"
 	"github.com/d-fi/GoFi/utils"
+	"github.com/go-resty/resty/v2"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
@@ -22,6 +23,57 @@ const (
 var cache = expirable.NewLRU[string, []byte](cacheSize, nil, cacheTTL)
 var publicAPIBaseURL = "https://api.deezer.com"
 
+// publicQuotaCode is the public API's "Quota limit exceeded" error code.
+const publicQuotaCode = 4
+
+// signInCodes are the gateway error codes that mean the session is missing,
+// expired or revoked.
+var signInCodes = map[string]bool{
+	"NEED_API_AUTH_REQUIRED":  true,
+	"NEED_API_AUTH":           true,
+	"NEED_USER_AUTH_REQUIRED": true,
+}
+
+// readyForGateway makes sure a session exists and that Deezer has not already
+// demanded a sign-in. After such a demand no further gateway call is made.
+func readyForGateway() error {
+	if err := ensureSession(); err != nil {
+		return err
+	}
+	return signInBlock()
+}
+
+// send performs one API call with a time limit. When the provider answers
+// "too many requests" with a short deadline, send waits it out once and tries
+// again. A longer deadline, or a second refusal, is returned as a
+// RateLimitError that carries the provider's deadline.
+func send(call func(ctx context.Context) (*resty.Response, error)) (*resty.Response, error) {
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+		resp, err := call(ctx)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode() != http.StatusTooManyRequests {
+			return resp, nil
+		}
+		limited := &RateLimitError{}
+		if deadline, ok := ParseRetryAfter(resp.Header().Get("Retry-After"), now()); ok {
+			limited.RetryAfter = deadline
+		}
+		pause := limited.RetryAfter.Sub(now())
+		if attempt > 1 || limited.RetryAfter.IsZero() || pause > maxInlineWait {
+			logger.Debug("Provider rate limit: %v", limited)
+			return nil, limited
+		}
+		logger.Warn("Provider asked for a pause of %s; waiting once", pause.Round(time.Second))
+		if err := wait(context.Background(), max(pause, 0)); err != nil {
+			return nil, err
+		}
+	}
+}
+
 func checkResponse(data []byte) (json.RawMessage, error) {
 	logger.Debug("Checking API response")
 	var apiResponse APIResponse
@@ -32,23 +84,17 @@ func checkResponse(data []byte) (json.RawMessage, error) {
 
 	switch errVal := apiResponse.Error.(type) {
 	case string:
-		if errVal == "NEED_API_AUTH_REQUIRED" || errVal == "NEED_API_AUTH" {
-			// Try to re-initialize with ARL if not already done
-			arl := os.Getenv("DEEZER_ARL")
-			if arl != "" && !IsInitialized() {
-				logger.Debug("Auth required, trying to initialize with ARL from environment...")
-				_, initErr := InitDeezerAPI(arl)
-				if initErr != nil {
-					logger.Error("Failed to initialize with ARL from environment: %v", initErr)
-				} else {
-					logger.Debug("Successfully initialized with ARL, retrying request")
-					return nil, fmt.Errorf("API auth initialized, please retry: %s", errVal)
-				}
-			}
+		if signInCodes[errVal] {
+			return nil, requireSignIn(errVal)
 		}
 		logger.Debug("API error: %s", errVal)
 		return nil, fmt.Errorf("API error: %s", errVal)
 	case map[string]any:
+		for code := range errVal {
+			if signInCodes[code] {
+				return nil, requireSignIn(code)
+			}
+		}
 		var errorMessage strings.Builder
 		for key, value := range errVal {
 			fmt.Fprintf(&errorMessage, "%s: %v, ", key, value)
@@ -68,14 +114,18 @@ func Request(body map[string]any, method string) ([]byte, error) {
 		return cachedData, nil
 	}
 
-	// Ensure ARL cookie is set
-	ensureAuth()
+	if err := readyForGateway(); err != nil {
+		return nil, err
+	}
 
 	logger.Debug("Making request with method: %s", method)
-	resp, err := Client.R().
-		SetBody(body).
-		SetQueryParam("method", method).
-		Post("/gateway.php")
+	resp, err := send(func(ctx context.Context) (*resty.Response, error) {
+		return Client.R().
+			SetContext(ctx).
+			SetBody(body).
+			SetQueryParam("method", method).
+			Post("/gateway.php")
+	})
 
 	if err != nil {
 		logger.Debug("Failed to make request: %v", err)
@@ -108,14 +158,18 @@ func RequestGet(method string, params map[string]any, key ...string) ([]byte, er
 		return cachedData, nil
 	}
 
-	// Ensure ARL cookie is set
-	ensureAuth()
+	if err := readyForGateway(); err != nil {
+		return nil, err
+	}
 
 	logger.Debug("Making GET request with method: %s", method)
-	resp, err := Client.R().
-		SetQueryParams(queryParams).
-		SetQueryParam("method", method).
-		Get("/gateway.php")
+	resp, err := send(func(ctx context.Context) (*resty.Response, error) {
+		return Client.R().
+			SetContext(ctx).
+			SetQueryParams(queryParams).
+			SetQueryParam("method", method).
+			Get("/gateway.php")
+	})
 
 	if err != nil {
 		logger.Debug("Failed to make GET request: %v", err)
@@ -148,11 +202,16 @@ func RequestPublicApi(slug string) ([]byte, error) {
 		return cachedData, nil
 	}
 
-	// Ensure ARL cookie is set for auth-required endpoints
-	ensureAuth()
+	// The public API answers without a session. Start one when an ARL is
+	// configured, but do not let a session problem block a public call.
+	if err := ensureSession(); err != nil {
+		logger.Debug("Continuing without a Deezer session: %v", err)
+	}
 
 	logger.Debug("Making public API request: %s", slug)
-	resp, err := Client.R().Get(publicAPIBaseURL + slug)
+	resp, err := send(func(ctx context.Context) (*resty.Response, error) {
+		return Client.R().SetContext(ctx).Get(publicAPIBaseURL + slug)
+	})
 	if err != nil {
 		logger.Debug("Failed to make public API request: %v", err)
 		return nil, err
@@ -161,6 +220,10 @@ func RequestPublicApi(slug string) ([]byte, error) {
 	results := resp.Body()
 	var errorResponse PublicAPIResponseError
 	if err := json.Unmarshal(results, &errorResponse); err == nil {
+		if errorResponse.Error.Code == publicQuotaCode {
+			logger.Debug("Public API quota reached")
+			return nil, &RateLimitError{}
+		}
 		if errorResponse.Error.Type != "" {
 			logger.Debug("API error: %s - %s (Code: %d)", errorResponse.Error.Type, errorResponse.Error.Message, errorResponse.Error.Code)
 			return nil, fmt.Errorf("API error: %s - %s (Code: %d)", errorResponse.Error.Type, errorResponse.Error.Message, errorResponse.Error.Code)
@@ -174,20 +237,4 @@ func RequestPublicApi(slug string) ([]byte, error) {
 	cache.Add(slug, results)
 	logger.Debug("Public API request successful, response cached")
 	return results, nil
-}
-
-// ensureAuth makes sure the API is initialized with an ARL token if available
-func ensureAuth() {
-	if !IsInitialized() {
-		arl := os.Getenv("DEEZER_ARL")
-		if arl != "" {
-			logger.Debug("Auto-initializing with ARL from environment...")
-			_, err := InitDeezerAPI(arl)
-			if err != nil {
-				logger.Error("Failed to auto-initialize: %v", err)
-			} else {
-				logger.Debug("Successfully auto-initialized with ARL")
-			}
-		}
-	}
 }
