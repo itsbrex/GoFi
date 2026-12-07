@@ -98,35 +98,38 @@ test('retry waits are 30 s, 2 min, 10 min, then 30 min, with bounded jitter', ()
 });
 
 test('FI-12: an outage is waited out with one request per step for all jobs', async () => {
-  let up = false;
-  const w = await world(() => (up ? ok : down));
-  const jobs = ids(5);
-  for (const [i, id] of jobs.entries()) await w.start(track(i + 1), { request_id: id });
-  // The first job tried at 0 s, +30 s, +2 min and +10 min, sleeping in between.
-  assert.deepEqual(w.slept, [30_000, 120_000, 600_000]);
-  assert.equal(w.calls.length, 4);
-  assert(w.calls.every(call => call.id === jobs[0]), 'only the oldest job asks the provider');
-  assert.deepEqual(await w.statuses(jobs), Array(5).fill('retry_wait'));
-  const first = await w.status(jobs[0]);
-  assert.equal(first.retry.attempt, 4);
-  assert.equal(Date.parse(first.retry.next_at), w.t + 30 * MIN);
-  assert.equal((await w.status(jobs[4])).retry.next_at, first.retry.next_at);
-  // Three hours of outage: one request per 30 minutes, whatever the number of jobs or pump runs.
-  const before = w.calls.length;
-  for (let step = 0; step < 6; step++) {
-    w.t += 10 * MIN; await w.pump();
-    w.t += 10 * MIN; await w.pump();
-    w.t += 10 * MIN; await w.pump();
+  // The three ways a provider can be out: no network, a 503, and a 429 that names no time.
+  for (const [reason, code] of [['network', 12], ['provider_error', 14], ['rate_limited', 13]]) {
+    let up = false;
+    const w = await world(() => (up ? ok : { status: 'needs_review', outcome: { state: 'retry', reason, code } }));
+    const jobs = ids(5);
+    for (const [i, id] of jobs.entries()) await w.start(track(i + 1), { request_id: id });
+    // The first job tried at 0 s, +30 s, +2 min and +10 min, sleeping in between.
+    assert.deepEqual(w.slept, [30_000, 120_000, 600_000], reason);
+    assert.equal(w.calls.length, 4, reason);
+    assert(w.calls.every(call => call.id === jobs[0]), `${reason}: only the oldest job asks the provider`);
+    assert.deepEqual(await w.statuses(jobs), Array(5).fill('retry_wait'), reason);
+    const first = await w.status(jobs[0]);
+    assert.deepEqual([first.retry.attempt, first.retry.reason], [4, reason]);
+    assert.equal(Date.parse(first.retry.next_at), w.t + 30 * MIN, reason);
+    assert.deepEqual((await w.status(jobs[4])).retry, first.retry, `${reason}: every held job shows the same wait`);
+    // Three hours of outage: one request per 30 minutes, whatever the number of jobs or pump runs.
+    const before = w.calls.length;
+    for (let step = 0; step < 6; step++) {
+      w.t += 10 * MIN; await w.pump();
+      w.t += 10 * MIN; await w.pump();
+      w.t += 10 * MIN; await w.pump();
+    }
+    assert.equal(w.calls.length - before, 6, reason);
+    assert((await w.statuses(jobs)).every(status => status === 'retry_wait'), `${reason}: no job ends failed`);
+    // Provider back: one probe by the oldest job, then the rest follow in order.
+    up = true;
+    w.t += 30 * MIN;
+    const mark = w.calls.length;
+    await w.pump();
+    assert.deepEqual(w.calls.slice(mark).map(call => call.id), jobs, reason);
+    assert.deepEqual(await w.statuses(jobs), Array(5).fill('verified'), reason);
   }
-  assert.equal(w.calls.length - before, 6);
-  assert((await w.statuses(jobs)).every(status => status === 'retry_wait'), 'no job ends failed');
-  // Provider back: one probe by the oldest job, then the rest follow in order.
-  up = true;
-  w.t += 30 * MIN;
-  const mark = w.calls.length;
-  await w.pump();
-  assert.deepEqual(w.calls.slice(mark).map(call => call.id), jobs);
-  assert.deepEqual(await w.statuses(jobs), Array(5).fill('verified'));
 });
 
 test('FI-12: after 24 h without success a job is kept as interrupted and one retry finishes it', async () => {
@@ -158,14 +161,19 @@ test('FI-20: a provider deadline is waited out in full, also across a restart', 
     for (const [i, id] of jobs.entries()) await w.start(track(i + 1), { request_id: id });
     assert.equal(w.calls.length, 1);
     assert.deepEqual(w.slept, [], 'a long deadline frees the worker instead of sleeping');
-    for (const id of jobs) {
-      const receipt = await w.status(id);
-      assert.equal(receipt.status, 'retry_wait');
-      assert(Date.parse(receipt.retry.next_at) >= deadline, 'next_at is at or after the deadline');
-    }
+    const held = async when => {
+      for (const id of jobs) {
+        const receipt = await w.status(id);
+        assert.equal(receipt.status, 'retry_wait', when);
+        assert(Date.parse(receipt.retry.next_at) >= deadline, `${when}: next_at is at or after the deadline`);
+      }
+    };
+    await held('at the start');
     // "Restart" at +10 min: nothing is in memory; the saved absolute time still holds.
     w.t += 10 * MIN; await w.pump();
+    await held('after the restart');
     w.t = deadline - 1; await w.pump();
+    await held('just before the deadline');
     assert.equal(w.calls.length, 1, 'zero provider calls before the deadline');
     w.t = deadline; await w.pump();
     assert.deepEqual(w.calls.slice(1).map(call => call.id), jobs, 'one probe, then the rest in order');
@@ -481,6 +489,7 @@ test('FI-17: a lost acknowledgement is answered with the same receipt', async ()
   await drop(w, id, body);                             // So the phone sends again.
   await w.pump();
   assert.deepEqual(await json(join(w.relay, 'receipts', `${id}.json`)), receipt);
+  await missing(join(w.relay, 'inbox', `${id}.json`)); // The item leaves waiting.
   assert.equal(w.calls.length, 1);
 });
 
