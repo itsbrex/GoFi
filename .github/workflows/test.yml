@@ -13,6 +13,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check repository hygiene
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_check_hygiene.py'
+          python3 scripts/check_hygiene.py
+          if [ -n "$BASE_SHA" ]; then
+            python3 scripts/check_hygiene.py --range "$BASE_SHA..HEAD"
+          fi
 
       - name: Set up Go
         uses: actions/setup-go@v7
