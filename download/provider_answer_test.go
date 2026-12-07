@@ -142,6 +142,14 @@ func TestTheMediaServiceSaysWhatItMet(t *testing.T) {
 		require.WithinDuration(t, time.Now().Add(10*time.Minute), limited.RetryAfter, 10*time.Second)
 	})
 
+	t.Run("a pause comes before a refusal in the same answer", func(t *testing.T) {
+		_, err := askMediaService(t, http.StatusTooManyRequests, `{"data":[{"errors":[{"code":2002,"message":"no rights"}]}]}`, "Retry-After", "600")
+
+		var limited *request.RateLimitError
+		require.ErrorAs(t, err, &limited, "the provider asked for a pause: nothing else in the answer counts before it")
+		require.WithinDuration(t, time.Now().Add(10*time.Minute), limited.RetryAfter, 10*time.Second)
+	})
+
 	t.Run("a refusal keeps its meaning beside an error status", func(t *testing.T) {
 		_, err := askMediaService(t, http.StatusForbidden, `{"data":[{"errors":[{"code":2002,"message":"no rights"}]}]}`)
 

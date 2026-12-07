@@ -120,6 +120,22 @@ func TestOtherSpotifyAnswersPassUnchanged(t *testing.T) {
 	var api spotifyapi.Error
 	require.ErrorAs(t, err, &api)
 	require.Equal(t, http.StatusNotFound, api.Status)
+	require.Equal(t, "Non existing id", api.Message, "what Spotify said must reach the caller in its own words")
 	var limited *request.RateLimitError
 	require.NotErrorAs(t, err, &limited)
+}
+
+// A plain HTTP client has no transport of its own: it means the default one.
+func TestAClientWithoutATransportOfItsOwnUsesTheDefaultOne(t *testing.T) {
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		body := `{"id":"4uLU6hMCjMI75M1A2tKUQC","name":"Fixture"}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+
+	track, err := apiClient(&http.Client{}).GetTrack(context.Background(), "4uLU6hMCjMI75M1A2tKUQC")
+
+	require.NoError(t, err)
+	require.Equal(t, "Fixture", track.Name)
 }

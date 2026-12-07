@@ -25,6 +25,8 @@ func TestALinkKeepsOnlyWhatIsSafeToShow(t *testing.T) {
 		{"the part after # goes", "https://www.deezer.com/a#SECRET", "https://www.deezer.com/a"},
 		{"two links in one text", "a https://x.example/p?q=1 b https://www.deezer.com/a?sid=2 c", "a https://x.example/… b https://www.deezer.com/a?… c"},
 		{"a host that only looks like Deezer keeps only its name", "https://deezer.com.example/secret/path", "https://deezer.com.example/…"},
+		{"a host that only ends like Deezer keeps only its name", "https://notdeezer.com/secret/path?sid=1", "https://notdeezer.com/…"},
+		{"a query alone leaves a mark that something was cut", "https://cdn.example?hdnea=SECRET", "https://cdn.example/…"},
 		{"text without a link is not changed", "disk full: 12 of 30 tracks", "disk full: 12 of 30 tracks"},
 	} {
 		if got := Text(c.in); got != c.want {

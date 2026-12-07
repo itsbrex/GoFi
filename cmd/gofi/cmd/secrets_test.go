@@ -3,7 +3,9 @@ package cmd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -43,4 +45,16 @@ func TestAFailedTrackShowsNoSecretPartOfALink(t *testing.T) {
 		assert.Contains(t, text, "cdnt-proxy-b.dzcdn.net", place+" still says which host failed")
 		assert.Contains(t, text, "gw-light.php", place+" still says which call failed")
 	}
+}
+
+// The last line of a failed run is what a person copies into a bug report.
+func TestTheLastLineOfAFailedRunShowsNoSecretPartOfALink(t *testing.T) {
+	failed := fmt.Errorf("could not ask Deezer: %w", &url.Error{Op: "Post", URL: "https://www.deezer.com/ajax/gw-light.php?api_token=SECRET&sid=SECRET", Err: io.ErrUnexpectedEOF})
+	var said string
+
+	code := report(failed, func(format string, a ...any) { said = fmt.Sprintf(format, a...) })
+
+	assert.NotContains(t, said, "SECRET")
+	assert.Contains(t, said, "gw-light.php", "it still says which call failed")
+	assert.Equal(t, exitCodeFor(failed), code)
 }
