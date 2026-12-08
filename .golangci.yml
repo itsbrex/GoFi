@@ -100,6 +100,20 @@ linters:
         linters:
           - gosec
         text: "G101|G117"
+      # The web companion runs the helper programs named in its private
+      # configuration (the gofi binary, flac, metaflac, the filing script) and
+      # a fixed curl. Links are validated against an allow-list first and
+      # every path is checked to stay inside a configured root.
+      - path: internal/companion/
+        linters:
+          - gosec
+        text: "G204|G122"
+      # Companion errors are shown to the person in the browser as full
+      # sentences, so they keep their capital letter and full stop.
+      - path: internal/companion/
+        linters:
+          - staticcheck
+        text: "ST1005"
       # Test doubles echo request parameters back into responses. They are
       # never rendered as HTML.
       - path: _test\.go$

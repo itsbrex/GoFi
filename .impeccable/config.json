@@ -1,0 +1,27 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "wide-tracking",
+        "value": "*",
+        "files": [
+          "web/companion-card.html",
+          "web/companion/index.html"
+        ],
+        "createdAt": "2026-11-07T10:03:30.746Z",
+        "reason": "Agent verified: wide spacing occurs only on short uppercase eyebrow labels; body paragraphs use normal or narrow spacing."
+      },
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "web/companion/index.html"
+        ],
+        "createdAt": "2026-11-07T10:03:31.421Z",
+        "reason": "Agent verified destination separator: mobile has only a top border with 15px top inset; desktop left border has 24px left inset. Zero mobile left padding does not touch a visible left edge."
+      }
+    ]
+  }
+}
