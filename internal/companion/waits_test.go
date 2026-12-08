@@ -63,37 +63,53 @@ func TestTheWaitsRememberEveryFailedTryWhetherACheckOrADownloadFailed(t *testing
 	same(t, "gofi runs", len(w.runs), 4)
 }
 
-// FI-12: Deezer is out of reach for three hours while five jobs wait.
+// FI-12: Deezer cannot be used for three hours while five jobs wait. Whether
+// the network is down, Deezer answers with an error of its own, or it asks for
+// a pause without naming a time: the wait is the same.
 func TestFI12FiveWaitingJobsCostOneTryPerStepAndFinishInOrder(t *testing.T) {
-	w := newWorld(t)
-	w.got = func(*Job, string) fetched { return fetched{code: failure.ExitNetwork} }
-	var jobs []*Job
-	for n := 1; n <= 5; n++ {
-		jobs = append(jobs, w.add(deezer(n)))
+	for name, tc := range map[string]struct {
+		code   int
+		reason string
+	}{
+		"the network is down":                  {failure.ExitNetwork, "network"},
+		"Deezer answers 503":                   {failure.ExitProvider, "provider_error"},
+		"Deezer answers 429 and names no time": {failure.ExitRateLimited, "rate_limited"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			w.got = func(*Job, string) fetched { return fetched{code: tc.code} }
+			var jobs []*Job
+			for n := 1; n <= 5; n++ {
+				jobs = append(jobs, w.add(deezer(n)))
+			}
+			var tries []time.Duration // when gofi was started, counted from noon
+			for ; w.at.Sub(noon) < 3*time.Hour; w.pass(10 * time.Second) {
+				before := len(w.runs)
+				w.work()
+				for range w.runs[before:] {
+					tries = append(tries, w.at.Sub(noon))
+				}
+				same(t, "states after "+w.at.Sub(noon).String(), states(jobs...), []string{"retry_wait", "retry_wait", "retry_wait", "retry_wait", "retry_wait"})
+				for _, j := range jobs {
+					same(t, "why a job waits after "+w.at.Sub(noon).String(), []any{j.Reason, j.Deadline}, []any{tc.reason, false})
+				}
+			}
+			// 30 s, 2 min and 10 min after each failure, then every 30 minutes.
+			same(t, "tries", tries, []time.Duration{0, 30 * time.Second, 150 * time.Second, 750 * time.Second,
+				2550 * time.Second, 4350 * time.Second, 6150 * time.Second, 7950 * time.Second, 9750 * time.Second})
+			// The oldest job tries alone, and the helper never runs more often than gofi.
+			same(t, "who tried", slices.Compact(slices.Clone(w.runs)), []string{"Song 1"})
+			if asked := len(w.calls()); asked > len(tries) {
+				t.Fatalf("%d helper runs for %d tries", asked, len(tries))
+			}
+			// Deezer is back: at the next try all five finish, oldest first.
+			w.got = w.ok
+			w.pass(jobs[0].RetryAt.Sub(w.at))
+			w.work()
+			same(t, "states", states(jobs...), []string{"complete", "complete", "complete", "complete", "complete"})
+			same(t, "saved in order", w.saved, []string{"Song 1", "Song 2", "Song 3", "Song 4", "Song 5"})
+		})
 	}
-	var tries []time.Duration // when gofi was started, counted from noon
-	for ; w.at.Sub(noon) < 3*time.Hour; w.pass(10 * time.Second) {
-		before := len(w.runs)
-		w.work()
-		for range w.runs[before:] {
-			tries = append(tries, w.at.Sub(noon))
-		}
-		same(t, "states after "+w.at.Sub(noon).String(), states(jobs...), []string{"retry_wait", "retry_wait", "retry_wait", "retry_wait", "retry_wait"})
-	}
-	// 30 s, 2 min and 10 min after each failure, then every 30 minutes.
-	same(t, "tries", tries, []time.Duration{0, 30 * time.Second, 150 * time.Second, 750 * time.Second,
-		2550 * time.Second, 4350 * time.Second, 6150 * time.Second, 7950 * time.Second, 9750 * time.Second})
-	// The oldest job tries alone, and the helper never runs more often than gofi.
-	same(t, "who tried", slices.Compact(slices.Clone(w.runs)), []string{"Song 1"})
-	if asked := len(w.calls()); asked > len(tries) {
-		t.Fatalf("%d helper runs for %d tries", asked, len(tries))
-	}
-	// Deezer is back: at the next try all five finish, oldest first.
-	w.got = w.ok
-	w.pass(jobs[0].RetryAt.Sub(w.at))
-	w.work()
-	same(t, "states", states(jobs...), []string{"complete", "complete", "complete", "complete", "complete"})
-	same(t, "saved in order", w.saved, []string{"Song 1", "Song 2", "Song 3", "Song 4", "Song 5"})
 }
 
 // What only a check closed, a check opens: the helper could not reach Deezer
