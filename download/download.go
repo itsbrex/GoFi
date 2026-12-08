@@ -6,10 +6,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/d-fi/GoFi/api"
 	"github.com/d-fi/GoFi/decrypt"
+	"github.com/d-fi/GoFi/internal/safefile"
 	"github.com/d-fi/GoFi/logger"
 	"github.com/d-fi/GoFi/metadata"
 	"github.com/d-fi/GoFi/utils"
@@ -61,53 +64,46 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 		return "", fmt.Errorf("failed to create directory: %v", err)
 	}
 
-	// Check if the file exists with this name or with the ID-based name.
-	// Use Lstat to detect files, symlinks, and aliases without following symlinks,
-	// and skip the download without renaming or touching timestamps.
-	if _, err := os.Lstat(savedPath); err == nil {
-		// File exists with the specified name (regular file, symlink, or alias)
+	// A destination counts as "already there" only when it holds a complete
+	// file. Timestamps and names are never touched for an existing file.
+	if exists, err := completeTrackExists(savedPath); err != nil {
+		return "", err
+	} else if exists {
 		logger.Debug("File already exists (skipping download): %s", savedPath)
 		return savedPath, nil
 	}
 
-	// Also check if the file exists with the default ID-based naming scheme
-	// if we're using a custom filename, to avoid duplicates
+	// Also check the default ID-based name when a custom filename is used,
+	// to avoid duplicates.
 	if options.Filename != "" {
 		safeTitle := utils.SanitizeFileName(track.SNG_TITLE)
 		defaultPath := filepath.Join(options.SaveToDir, fmt.Sprintf("%s-%s.%s", safeTitle, track.SNG_ID, ext))
-		if _, err := os.Lstat(defaultPath); err == nil {
-			// File exists with default name - skip download
+		if exists, err := completeTrackExists(defaultPath); err != nil {
+			return "", err
+		} else if exists {
 			logger.Debug("File already exists with default name (skipping download): %s", defaultPath)
 			return defaultPath, nil
 		}
 	}
 
-	// Open the destination file
-	out, err := os.Create(savedPath)
+	// Write beside the destination and rename only when the track is complete,
+	// so a kill or power loss can never leave a partial file at the final name.
+	sweepStaleOnce(filepath.Dir(savedPath))
+	pending, err := safefile.Create(savedPath)
 	if err != nil {
 		logger.Debug("Failed to create file: %v", err)
 		return "", fmt.Errorf("failed to create file: %v", err)
 	}
-	complete := false
-	defer func() {
-		out.Close()
-		if !complete {
-			logger.Debug("Removing incomplete file: %s", savedPath)
-			_ = os.Remove(savedPath)
-		}
-	}()
+	defer pending.Discard()
 
-	if err := downloadAudio(ctx, trackData, out, options.OnProgress); err != nil {
+	if err := downloadAudio(ctx, trackData, pending.File(), options.OnProgress); err != nil {
 		return "", err
-	}
-	if err := out.Close(); err != nil {
-		return "", fmt.Errorf("failed to close downloaded file: %w", err)
 	}
 
 	logger.Debug("Track downloaded successfully")
 
 	// Decrypt the downloaded track if necessary
-	trackBody, err := os.ReadFile(savedPath)
+	trackBody, err := os.ReadFile(pending.Name())
 	if err != nil {
 		logger.Debug("Failed to read downloaded file for decryption: %v", err)
 		return "", fmt.Errorf("failed to read downloaded file for decryption: %v", err)
@@ -130,8 +126,7 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 	}
 	logger.Debug("Metadata added successfully")
 
-	// Write the track with metadata back to the specified file
-	if err := os.WriteFile(savedPath, trackWithMetadata, 0644); err != nil {
+	if err := pending.Replace(trackWithMetadata); err != nil {
 		logger.Debug("Failed to save track with metadata: %v", err)
 		return "", fmt.Errorf("failed to save track with metadata: %v", err)
 	}
@@ -141,8 +136,44 @@ func DownloadTrack(ctx context.Context, options DownloadTrackOptions) (string, e
 			return "", fmt.Errorf("failed to save album cover file: %v", err)
 		}
 	}
+	// The cover is saved first: a track is only reported when everything is in place.
+	if err := pending.Commit(); err != nil {
+		logger.Debug("Failed to save track with metadata: %v", err)
+		return "", fmt.Errorf("failed to save track with metadata: %v", err)
+	}
 	logger.Debug("Track saved with metadata to: %s", savedPath)
-	complete = true
 
 	return savedPath, nil
+}
+
+// completeTrackExists reports whether path already holds a complete file. A
+// zero-byte file is not a track and may be replaced. A link that leads
+// nowhere is an error: it is left untouched and the track fails.
+func completeTrackExists(path string) (bool, error) {
+	state, err := safefile.Inspect(path)
+	if err != nil {
+		return false, fmt.Errorf("failed to inspect destination: %w", err)
+	}
+	switch state {
+	case safefile.Complete:
+		return true, nil
+	case safefile.Broken:
+		return false, &safefile.BrokenError{Path: path}
+	}
+	return false, nil
+}
+
+var sweptFolders sync.Map
+
+// sweepStaleOnce removes day-old temporary files a killed run left in dir.
+// One look per folder per process is enough.
+func sweepStaleOnce(dir string) {
+	if _, seen := sweptFolders.LoadOrStore(dir, struct{}{}); seen {
+		return
+	}
+	if removed, err := safefile.SweepStale(dir, 24*time.Hour); err != nil {
+		logger.Debug("Could not sweep stale temporary files in %s: %v", dir, err)
+	} else if removed > 0 {
+		logger.Debug("Removed %d stale temporary file(s) from %s", removed, dir)
+	}
 }

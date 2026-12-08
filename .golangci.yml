@@ -114,6 +114,12 @@ linters:
         linters:
           - staticcheck
         text: "ST1005"
+      # A test may re-run its own binary as a helper process, for example to
+      # kill a real process in the middle of a transfer.
+      - path: _test\.go$
+        linters:
+          - gosec
+        text: "G204|G702"
       # Test doubles echo request parameters back into responses. They are
       # never rendered as HTML.
       - path: _test\.go$
