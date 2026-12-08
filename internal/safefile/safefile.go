@@ -38,6 +38,10 @@ type Pending struct {
 // Create opens a temporary file in the destination's folder. Nothing appears
 // at final until Commit succeeds.
 func Create(final string) (*Pending, error) {
+	return create(final, 0o644)
+}
+
+func create(final string, mode os.FileMode) (*Pending, error) {
 	random := make([]byte, randomHexLength/2)
 	if _, err := rand.Read(random); err != nil {
 		return nil, fmt.Errorf("create temporary name: %w", err)
@@ -50,7 +54,7 @@ func Create(final string) (*Pending, error) {
 		_, size := utf8.DecodeLastRuneInString(base)
 		base = base[:len(base)-size]
 	}
-	file, err := os.OpenFile(filepath.Join(filepath.Dir(final), "."+base+suffix), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+	file, err := os.OpenFile(filepath.Join(filepath.Dir(final), "."+base+suffix), os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return nil, fmt.Errorf("create temporary file: %w", err)
 	}
@@ -110,7 +114,18 @@ func (p *Pending) Discard() {
 
 // WriteFile writes data to path so that path only ever holds complete content.
 func WriteFile(path string, data []byte) error {
-	pending, err := Create(path)
+	return writeFile(path, data, 0o644)
+}
+
+// WritePrivateFile is WriteFile for content that holds a credential: the file
+// is readable and writable by its owner only, also when it replaces a file
+// that others could read.
+func WritePrivateFile(path string, data []byte) error {
+	return writeFile(path, data, 0o600)
+}
+
+func writeFile(path string, data []byte, mode os.FileMode) error {
+	pending, err := create(path, mode)
 	if err != nil {
 		return err
 	}

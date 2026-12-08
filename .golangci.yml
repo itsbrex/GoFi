@@ -120,6 +120,11 @@ linters:
         linters:
           - gosec
         text: "G204|G702"
+      # Test fixtures use made-up passwords and tokens.
+      - path: _test\.go$
+        linters:
+          - gosec
+        text: "G101"
       # Test doubles echo request parameters back into responses. They are
       # never rendered as HTML.
       - path: _test\.go$

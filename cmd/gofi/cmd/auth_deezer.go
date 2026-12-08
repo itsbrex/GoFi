@@ -12,7 +12,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var deezerAuthForce bool
+var (
+	deezerAuthForce bool
+	deezerEnvFile   string
+)
 
 func resolveDeezerARL(
 	force bool,
@@ -87,6 +90,11 @@ for the Deezer ARL cookie and save it to your environment.`,
 		)
 		if err != nil {
 			switch failure.Classify(err) {
+			case failure.Interactive:
+				// The keychain is showing a dialog that nobody answered.
+				dm.PrintError("The Mac keychain is waiting for approval.")
+				dm.PrintInfo("Approve the request at the Mac, or run 'gofi auth deezer' there. Nothing was changed.")
+				return fmt.Errorf("deezer browser authentication needs a person at the Mac: %w", err)
 			case failure.Network, failure.RateLimited, failure.Provider:
 				// Deezer could not be asked. This is not a sign-in problem.
 				dm.PrintError("Could not reach Deezer: %v", err)
@@ -126,11 +134,15 @@ for the Deezer ARL cookie and save it to your environment.`,
 			}
 		}
 
-		if err := persistDeezerARL(cleanARL.String(), auth.SaveARLToEnv, os.Setenv); err != nil {
-			dm.PrintError("Failed to persist authenticated ARL: %v", err)
+		// Save to the file the session came from, not blindly to ./.env: running
+		// this command from another folder must still update the file in use.
+		target := resolveEnvTarget(deezerEnvFile, os.Getenv("GOFI_ENV_FILE"), envSources["DEEZER_ARL"], envFileCandidates())
+		save := func(arl string) error { return auth.SaveARLToFile(target, arl) }
+		if err := persistDeezerARL(cleanARL.String(), save, os.Setenv); err != nil {
+			dm.PrintError("Failed to persist authenticated ARL to %s: %v", target, err)
 			return err
 		}
-		dm.PrintSuccess("ARL token saved to .env file")
+		dm.PrintSuccess("ARL token saved to %s", target)
 
 		fmt.Println()
 		dm.PrintSuccess("Successfully authenticated with Deezer!")
@@ -142,5 +154,6 @@ for the Deezer ARL cookie and save it to your environment.`,
 
 func init() {
 	authDeezerCmd.Flags().BoolVar(&deezerAuthForce, "force", false, "Require a Deezer ARL from browser cookies and disable cached fallback")
+	authDeezerCmd.Flags().StringVar(&deezerEnvFile, "env-file", "", "Environment file to save the session to (env: GOFI_ENV_FILE; default: the file it was loaded from)")
 	authCmd.AddCommand(authDeezerCmd)
 }

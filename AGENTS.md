@@ -200,7 +200,7 @@ Configuration (Priority: CLI flags > Environment variables > Default values):
 ## Important File Paths
 
 - **Spotify Authentication**: `~/.config/gofi/spotify_token.json` - Stores OAuth2 tokens
-- **Environment Variables**: caller environment, current-directory `.env`, then `.env` beside the resolved repo binary; existing environment values win
+- **Environment Variables**: caller environment, `GOFI_ENV_FILE` when set, current-directory `.env`, then `.env` beside the resolved repo binary; existing environment values win. `gofi auth deezer` saves the session to the file it was loaded from (override: `--env-file` / `GOFI_ENV_FILE`), atomically and with mode 0600
 - **Binary Location**: `gofi` in project root (excluded from git)
 
 ## Cover Size Settings

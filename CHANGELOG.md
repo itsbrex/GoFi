@@ -6,6 +6,7 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Added
 
+- **`gofi auth deezer --env-file FILE`** and **`GOFI_ENV_FILE`** name the environment file a session is read from and saved to.
 - **Exit codes that name the problem**: 10 sign-in required, 11 format or capability unavailable, 12 network, 13 rate limited, 14 provider error, 15 configuration, 20 interrupted, 21 some tracks failed, 130 stopped by a signal. Any non-zero code is still a failure.
 - **`gofi download --result-json FILE`** writes one outcome per track, the exit code, the provider that needs a sign-in and a provider deadline (`retry_after_at`) in one atomic step at exit.
 - **AGENTS.md** as the canonical agent guide; `CLAUDE.md` reduced to a `@AGENTS.md` shim so Claude Code's auto-discovery still works while making the doc agent-agnostic (Codex, Cursor, etc.).
@@ -39,6 +40,8 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Fixed
 
+- **A refreshed Deezer session is saved to the file it was loaded from**, not always to `./.env` in the current folder, so running `gofi auth deezer` from another folder no longer leaves the real file stale. The file is replaced in one step and is readable by its owner only (it used to be created with mode 0644 and written in place).
+- **The macOS keychain lookup has a 10 second limit** and is made once per browser instead of once per cookie. When the keychain is waiting for a person at an unattended Mac, `gofi auth deezer` says so, stops searching other browsers and exits with code 10 instead of hanging.
 - **Long tracks on slow links are no longer cut off.** The five-minute limit on a transfer was a total limit, so a slow but working download failed three times from the start. A transfer now ends only when no byte arrives for 60 seconds, or when it cannot finish inside an allowance that grows with the file size.
 - **A track whose lookup failed is now counted as failed.** Albums and playlists used to drop it and could still print "All downloads completed successfully" with exit code 0. Lookups now run inside the workers.
 - **Network trouble is no longer reported as "sign in again".** A Spotify timeout, a Deezer check that cannot reach Deezer and a failed Deezer search each say what happened. `gofi auth deezer` leaves the saved session unchanged unless Deezer itself rejected it.

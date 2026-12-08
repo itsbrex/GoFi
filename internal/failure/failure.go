@@ -31,6 +31,9 @@ const (
 	None Class = ""
 	// AuthRequired: the provider wants a new sign-in. Never retried automatically.
 	AuthRequired Class = "auth_required"
+	// Interactive: the machine is waiting for a person, for example a keychain
+	// dialog on an unattended Mac. Like a sign-in, it is never retried automatically.
+	Interactive Class = "interactive_required"
 	// Capability: the account may not have this, or the format does not exist.
 	Capability Class = "capability"
 	// Network: the provider could not be reached. Worth retrying.
@@ -69,7 +72,7 @@ func ExitCode(class Class) int {
 	switch class {
 	case None:
 		return ExitOK
-	case AuthRequired:
+	case AuthRequired, Interactive:
 		return ExitAuthRequired
 	case Capability:
 		return ExitCapability
@@ -114,6 +117,9 @@ func Classify(err error) Class {
 	var explicit *Error
 	if errors.As(err, &explicit) {
 		return explicit.Class
+	}
+	if errors.Is(err, auth.ErrInteractiveRequired) {
+		return Interactive
 	}
 	if errors.Is(err, request.ErrAuthRequired) || errors.Is(err, auth.ErrSessionInvalid) || errors.Is(err, spotify.ErrNoToken) {
 		return AuthRequired
@@ -221,7 +227,7 @@ func ProviderOf(err error) string {
 		return explicit.Provider
 	}
 	var check *auth.CheckStatusError
-	if errors.Is(err, request.ErrAuthRequired) || errors.Is(err, auth.ErrSessionInvalid) || errors.As(err, &check) {
+	if errors.Is(err, request.ErrAuthRequired) || errors.Is(err, auth.ErrSessionInvalid) || errors.As(err, &check) || errors.Is(err, auth.ErrInteractiveRequired) {
 		return "deezer"
 	}
 	var api spotifyapi.Error

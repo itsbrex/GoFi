@@ -176,7 +176,9 @@ SPOTIFY_CLIENT_SECRET=your_spotify_client_secret_here
 DEEZER_ARL=your_deezer_arl_here
 ```
 
-GoFi reads caller environment first, then `.env` in the current directory, then `.env` beside the resolved repository binary. Existing environment variables are never overwritten. This lets `/usr/local/bin/gofi` remain a symlink to the repo build while still finding repo-root credentials from a launcher or another working directory.
+GoFi reads the caller's environment first, then the file named by `GOFI_ENV_FILE` when that is set, then `.env` in the current directory, then `.env` beside the resolved repository binary. Existing environment variables are never overwritten. This lets `/usr/local/bin/gofi` remain a symlink to the repo build while still finding repo-root credentials from a launcher or another working directory.
+
+`gofi auth deezer` saves a refreshed session back to the file it was loaded from, wherever you run the command. Use `--env-file FILE` (or `GOFI_ENV_FILE`) to name another file. The file is replaced in one step, is readable by its owner only, and only its `DEEZER_ARL` line changes. The command prints the file's path, never the value.
 
 Spotify access and refresh tokens are not stored in `.env`. GoFi writes structured OAuth state atomically to `~/.config/gofi/spotify_token.json` with mode `0600`. Keeping mutable tokens separate avoids rewriting static credentials and malformed `.env` state.
 

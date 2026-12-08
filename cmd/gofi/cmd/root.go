@@ -100,9 +100,19 @@ func init() {
 	rootCmd.AddCommand(downloadCmd)
 }
 
-// loadEnvFile loads environment variables from .env file
-func loadEnvFile() {
-	candidates := []string{filepath.Clean(".env")}
+// envSources records, for each variable an environment file supplied, the
+// absolute path of that file. A value the caller exported is not in it.
+var envSources = map[string]string{}
+
+// envFileCandidates lists the environment files that are read, in order:
+// GOFI_ENV_FILE when set, .env in the current folder, then .env beside the
+// resolved program. Paths are absolute and listed once.
+func envFileCandidates() []string {
+	var candidates []string
+	if explicit := os.Getenv("GOFI_ENV_FILE"); explicit != "" {
+		candidates = append(candidates, explicit)
+	}
+	candidates = append(candidates, ".env")
 	if executable, err := os.Executable(); err == nil {
 		if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
 			candidates = append(candidates, filepath.Join(filepath.Dir(resolved), ".env"))
@@ -110,6 +120,7 @@ func loadEnvFile() {
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
+	absolutes := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		absolute, err := filepath.Abs(candidate)
 		if err != nil {
@@ -119,10 +130,45 @@ func loadEnvFile() {
 			continue
 		}
 		seen[absolute] = struct{}{}
-		if err := loadEnvFileAt(absolute); err != nil && !os.IsNotExist(err) {
-			logger.Debug("Unable to load environment file %s: %v", absolute, err)
+		absolutes = append(absolutes, absolute)
+	}
+	return absolutes
+}
+
+// loadEnvFile loads environment variables from the environment files.
+func loadEnvFile() {
+	for _, path := range envFileCandidates() {
+		if err := loadEnvFileAt(path); err != nil && !os.IsNotExist(err) {
+			logger.Debug("Unable to load environment file %s: %v", path, err)
 		}
 	}
+}
+
+// resolveEnvTarget decides which environment file a refreshed session is
+// saved to: an explicit flag, then GOFI_ENV_FILE, then the file the session
+// was loaded from, then the first candidate that exists, then a new file at
+// the first candidate.
+func resolveEnvTarget(flagValue, envValue, loadedFrom string, candidates []string) string {
+	for _, explicit := range []string{flagValue, envValue} {
+		if explicit != "" {
+			if absolute, err := filepath.Abs(explicit); err == nil {
+				return absolute
+			}
+			return explicit
+		}
+	}
+	if loadedFrom != "" {
+		return loadedFrom
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ".env"
 }
 
 func loadEnvFileAt(path string) error {
@@ -162,6 +208,7 @@ func loadEnvFileAt(path string) error {
 		if err := os.Setenv(key, value); err != nil {
 			return fmt.Errorf("set environment variable %s: %w", key, err)
 		}
+		envSources[key] = path
 		logger.Debug("Set environment variable: %s", key)
 	}
 	return nil
