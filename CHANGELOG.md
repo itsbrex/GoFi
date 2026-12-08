@@ -39,6 +39,7 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Fixed
 
+- **Long tracks on slow links are no longer cut off.** The five-minute limit on a transfer was a total limit, so a slow but working download failed three times from the start. A transfer now ends only when no byte arrives for 60 seconds, or when it cannot finish inside an allowance that grows with the file size.
 - **A track whose lookup failed is now counted as failed.** Albums and playlists used to drop it and could still print "All downloads completed successfully" with exit code 0. Lookups now run inside the workers.
 - **Network trouble is no longer reported as "sign in again".** A Spotify timeout, a Deezer check that cannot reach Deezer and a failed Deezer search each say what happened. `gofi auth deezer` leaves the saved session unchanged unless Deezer itself rejected it.
 - **One Ctrl-C or SIGTERM stops the whole run.** Signal handling used to be per track, so the remaining tracks kept downloading. A sign-in error, a provider deadline and a network outage also stop the batch at once, with one message.

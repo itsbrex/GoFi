@@ -18,6 +18,44 @@ import (
 
 const audioTransferAttempts = 3
 
+// Two limits bound one transfer attempt. Neither changes the shared API
+// client's settings.
+var (
+	// transferIdleLimit ends an attempt when no byte has arrived for this
+	// long. It is a stall limit: a slow link that keeps delivering is fine.
+	transferIdleLimit = 60 * time.Second
+	// transferBaseLimit plus the time the file needs at
+	// transferMinBytesPerSecond is the most one attempt may take in total.
+	transferBaseLimit               = 5 * time.Minute
+	transferMinBytesPerSecond int64 = 16 * 1024
+)
+
+// ErrTransferStalled means the server stopped sending. The attempt is retried.
+var ErrTransferStalled = fmt.Errorf("audio transfer stalled, no bytes received in time: %w", context.DeadlineExceeded)
+
+// ErrTransferTooSlow means the transfer kept moving but could not finish
+// inside its size-scaled allowance. It is not retried: a second try from zero
+// on the same link would only spend the allowance again.
+var ErrTransferTooSlow = fmt.Errorf("audio transfer too slow to finish in its allowance: %w", context.DeadlineExceeded)
+
+// transferAllowance is the total time one attempt may take for a file of the
+// given size. A larger file gets proportionally longer.
+func transferAllowance(size int64) time.Duration {
+	if size <= 0 || transferMinBytesPerSecond <= 0 {
+		return transferBaseLimit
+	}
+	return transferBaseLimit + time.Duration(float64(size)/float64(transferMinBytesPerSecond)*float64(time.Second))
+}
+
+// limitCause returns the limit that ended an attempt, if one did.
+func limitCause(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if errors.Is(cause, ErrTransferStalled) || errors.Is(cause, ErrTransferTooSlow) {
+		return cause
+	}
+	return nil
+}
+
 // downloadAudio retries the entire stream, not just the request for its headers.
 // Restarting from zero avoids mixing partial encrypted bytes or relying on CDN
 // Range support. The destination belongs to this download and is reset each time.
@@ -56,12 +94,19 @@ func downloadAudio(ctx context.Context, track *TrackDownloadUrl, out *os.File, p
 }
 
 func downloadAudioAttempt(ctx context.Context, track *TrackDownloadUrl, out *os.File, progress ProgressCallback) (bool, error) {
-	// Bound a stalled transfer without changing the shared API client's settings.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(transferIdleLimit, func() { cancel(ErrTransferStalled) })
+	defer idle.Stop()
+	allowance := time.AfterFunc(transferAllowance(track.FileSize), func() { cancel(ErrTransferTooSlow) })
+	defer allowance.Stop()
+
 	resp, err := request.Client.R().SetContext(ctx).SetDoNotParseResponse(true).
 		SetHeader("Accept-Encoding", "identity").Get(track.TrackUrl)
 	if err != nil {
+		if cause := limitCause(ctx); cause != nil {
+			return errors.Is(cause, ErrTransferStalled), cause
+		}
 		// Signed media URLs must not leak into warnings or result messages.
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
@@ -88,6 +133,7 @@ func downloadAudioAttempt(ctx context.Context, track *TrackDownloadUrl, out *os.
 	for {
 		n, readErr := resp.RawBody().Read(buffer)
 		if n > 0 {
+			idle.Reset(transferIdleLimit) // bytes arrived: the transfer is alive
 			written, writeErr := out.Write(buffer[:n])
 			if writeErr != nil {
 				return false, fmt.Errorf("failed to write download: %w", writeErr)
@@ -110,6 +156,9 @@ func downloadAudioAttempt(ctx context.Context, track *TrackDownloadUrl, out *os.
 			return false, nil
 		}
 		if readErr != nil {
+			if cause := limitCause(ctx); cause != nil {
+				return errors.Is(cause, ErrTransferStalled), cause
+			}
 			return retryableTransferError(readErr), readErr
 		}
 	}
