@@ -55,6 +55,5 @@ jobs:
 
       - name: Run tests
         env:
-          DEEZER_ARL: ${{ secrets.DEEZER_ARL }}
           GOFI_LIVE_TESTS: "1"
         run: go test -race -cover ./...

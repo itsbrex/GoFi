@@ -3,13 +3,76 @@ GOBUILD = $(GOCMD) build
 GOCLEAN = $(GOCMD) clean
 GOTEST = $(GOCMD) test
 
+# Binary names
 BINARY_NAME ?= d-fi
+NEW_BINARY_NAME ?= gofi
 CLI_PACKAGE ?= ./cmd/d-fi
+GOFI_PACKAGE ?= ./cmd/gofi
 BUILD_DIR ?= build
 LDFLAGS ?= -s -w
 
+# Installation directory
+PREFIX ?= /usr/local
+BINDIR = $(PREFIX)/bin
+
+# Detect OS for installation
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+    INSTALL_CMD = ln -sf
+else
+    INSTALL_CMD = ln -sf
+endif
+
+# Build the d-fi binary
 build:
 	CGO_ENABLED=0 $(GOBUILD) -ldflags "$(LDFLAGS)" -o $(BINARY_NAME) $(CLI_PACKAGE)
+
+# Build the GoFi CLI binary
+build-cli:
+	CGO_ENABLED=1 $(GOBUILD) -ldflags "$(LDFLAGS) -X github.com/d-fi/GoFi/cmd/gofi/cmd.version=$$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o $(NEW_BINARY_NAME) $(GOFI_PACKAGE)
+
+# Build all binaries
+build-all: build build-cli
+
+# Install the new CLI binary
+install: build-cli
+	@echo "Installing $(NEW_BINARY_NAME) to $(BINDIR)..."
+	@mkdir -p $(BINDIR)
+	@if [ -w $(BINDIR) ]; then \
+		cp $(NEW_BINARY_NAME) $(BINDIR)/$(NEW_BINARY_NAME); \
+		chmod 755 $(BINDIR)/$(NEW_BINARY_NAME); \
+		echo "✓ Installed $(NEW_BINARY_NAME) to $(BINDIR)"; \
+	else \
+		echo "Installing to $(BINDIR) (requires sudo)..."; \
+		sudo cp $(NEW_BINARY_NAME) $(BINDIR)/$(NEW_BINARY_NAME); \
+		sudo chmod 755 $(BINDIR)/$(NEW_BINARY_NAME); \
+		echo "✓ Installed $(NEW_BINARY_NAME) to $(BINDIR)"; \
+	fi
+	@echo "Run 'gofi --help' to get started"
+
+# Install using symlink (for development)
+install-dev: build-cli
+	@echo "Creating symlink for $(NEW_BINARY_NAME) in $(BINDIR)..."
+	@mkdir -p $(BINDIR)
+	@if [ -w $(BINDIR) ]; then \
+		$(INSTALL_CMD) $(PWD)/$(NEW_BINARY_NAME) $(BINDIR)/$(NEW_BINARY_NAME); \
+		echo "✓ Symlinked $(NEW_BINARY_NAME) to $(BINDIR)"; \
+	else \
+		echo "Creating symlink in $(BINDIR) (requires sudo)..."; \
+		sudo $(INSTALL_CMD) $(PWD)/$(NEW_BINARY_NAME) $(BINDIR)/$(NEW_BINARY_NAME); \
+		echo "✓ Symlinked $(NEW_BINARY_NAME) to $(BINDIR)"; \
+	fi
+	@echo "Run 'gofi --help' to get started"
+
+# Uninstall
+uninstall:
+	@echo "Removing $(NEW_BINARY_NAME) from $(BINDIR)..."
+	@if [ -w $(BINDIR)/$(NEW_BINARY_NAME) ]; then \
+		rm -f $(BINDIR)/$(NEW_BINARY_NAME); \
+	else \
+		sudo rm -f $(BINDIR)/$(NEW_BINARY_NAME); \
+	fi
+	@echo "✓ Uninstalled $(NEW_BINARY_NAME)"
 
 pkg: clean-pkg
 	mkdir -p $(BUILD_DIR)
@@ -47,7 +110,7 @@ clean-pkg:
 
 clean: clean-pkg
 	$(GOCLEAN)
-	rm -f $(BINARY_NAME)
+	rm -f $(BINARY_NAME) $(NEW_BINARY_NAME)
 
 test:
 	$(GOCLEAN) -testcache
@@ -60,4 +123,7 @@ test-offline:
 lint:
 	golangci-lint run ./...
 
-.PHONY: build pkg verify-pkg clean-pkg clean test test-offline lint
+# Default target
+default: build-cli
+
+.PHONY: build build-cli build-all install install-dev uninstall pkg verify-pkg clean-pkg clean test test-offline lint default
