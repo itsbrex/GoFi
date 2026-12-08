@@ -118,6 +118,8 @@ func DzAuthenticate(ctx context.Context) (*UserData, error) {
 	}
 
 	logger.Debug("Authenticating with Deezer to retrieve user data.")
+	ctx, cancel := request.APIContext(ctx)
+	defer cancel()
 	resp, err := request.Client.R().
 		SetContext(ctx).
 		SetQueryParams(map[string]string{
@@ -176,6 +178,8 @@ func GetTrackUrlFromServer(ctx context.Context, trackToken, format string) (stri
 		return "", &WrongLicense{Format: format}
 	}
 
+	ctx, cancel := request.APIContext(ctx)
+	defer cancel()
 	resp, err := request.Client.R().
 		SetContext(ctx).
 		SetBody(map[string]any{

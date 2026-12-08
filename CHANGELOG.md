@@ -31,8 +31,16 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 - **Spotify token writes** are atomic, private (`0600`), and refreshed tokens are persisted automatically.
 - **Deezer authentication** now requires live authenticated-user and download-license proof before persisting an ARL. Browser discovery skips stale/anonymous cookies across default/named Chromium and all Firefox profiles, uses unique private temporary database copies, never prints token previews, and fails when `.env` persistence fails.
 
+### Security
+
+- **The Deezer session cookie, session id and API key are now sent to Deezer hosts only.** The shared HTTP client used to attach them to every request, including requests to media CDNs and to other providers such as Tidal.
+
 ### Fixed
 
+- **Starting the program no longer contacts Deezer.** Loading the request package used to ping Deezer whenever `DEEZER_ARL` was exported, even for `--version` and `--help` (four attempts and about nine seconds when offline). A session is now started on first use.
+- **Concurrent first calls share one session start**, and a failed start is not repeated for 30 seconds instead of once per request.
+- **A sign-in error from Deezer is now a typed error** (`request.ErrAuthRequired`). After the first one, later gateway calls fail at once without contacting Deezer, so a playlist no longer asks again for every remaining track.
+- **API calls have a 30 second limit.** A provider "too many requests" answer becomes `request.RateLimitError` with the provider deadline; a deadline of up to 30 seconds is waited out once.
 - **Killed or interrupted downloads** no longer leave a partial or still-encrypted file at the final name. Both CLIs write to a hidden temporary file beside the destination and rename it only when the track is complete and tagged. Temporary files left by a hard kill are removed after a day.
 - **A link that leads nowhere or an empty file** is no longer counted as an existing track. A broken link fails that track and is left untouched; an empty file is downloaded again.
 - **Tracks Deezer only has as MP3** no longer fail with `lookup e-cdns-proxy-N.dzcdn.net: no such host`. An empty `get_url` media list is now a typed `FormatUnavailable` error, the dead legacy CDN is skipped for it, and `download.DownloadTrack` steps down FLAC → MP3 320 → MP3 128 (also on `WrongLicense`), logging a warning and saving with the extension of the quality that actually resolved. When the legacy CDN fallback does fail, the media-API error is reported instead of the DNS noise.

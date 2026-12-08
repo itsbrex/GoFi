@@ -1,8 +1,10 @@
 package metadata
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/d-fi/GoFi/internal/livetest"
@@ -77,6 +79,31 @@ func TestDownloadAlbumCoverDoesNotCacheHTTPError(t *testing.T) {
 	assert.Equal(t, []byte("jpeg"), cover)
 	assert.Equal(t, 2, requests)
 }
+
+func TestDownloadAlbumCoverCarriesATimeLimit(t *testing.T) {
+	previousClient := request.Client
+	previousCache := albumCoverCache
+	t.Cleanup(func() {
+		request.Client = previousClient
+		albumCoverCache = previousCache
+	})
+	albumCoverCache = expirable.NewLRU[string, []byte](cacheSize, nil, cacheTTL)
+	hasDeadline := false
+	request.Client = resty.New().SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, hasDeadline = r.Context().Deadline()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("jpeg")), Request: r}, nil
+	}))
+
+	cover, err := DownloadAlbumCover(ALB_PICTURE, 500)
+
+	require.NoError(t, err)
+	assert.Equal(t, []byte("jpeg"), cover)
+	assert.True(t, hasDeadline, "a silent image server must not hang a download")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestIsValidCoverSize(t *testing.T) {
 	tests := map[int]bool{

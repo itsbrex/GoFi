@@ -13,6 +13,7 @@ import (
 )
 
 func TestRequestGetCacheKeyIncludesParams(t *testing.T) {
+	t.Setenv("DEEZER_ARL", "") // never inherit a session from the developer's shell
 	previousClient := Client
 	previousCache := cache
 	t.Cleanup(func() {
@@ -47,6 +48,7 @@ func TestRequestGetCacheKeyIncludesParams(t *testing.T) {
 }
 
 func TestRequestPublicApiDoesNotCacheHTTPError(t *testing.T) {
+	t.Setenv("DEEZER_ARL", "") // never inherit a session from the developer's shell
 	previousClient := Client
 	previousCache := cache
 	previousPublicApiBaseURL := publicAPIBaseURL
