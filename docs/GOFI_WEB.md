@@ -91,6 +91,51 @@ Account checks run in the background. Status requests return at once and the
 page polls for the result, so a slow provider cannot make a reachable Mac look
 offline.
 
+The answer "signed in" is reused for five minutes, any other answer for ten
+seconds. Opening the page never recovers a session and never makes a wait
+longer. Only a job that is about to download, or you pressing **Check
+connections**, may recover a saved browser session, and a job does so once.
+
+## When a download cannot go on
+
+A job that cannot run now is kept and continues by itself. It is never dropped
+and you never have to paste the link again.
+
+| State | Meaning | What ends it |
+| --- | --- | --- |
+| `queued` | Waiting for its turn | The worker |
+| `running` | Checking, downloading or verifying | The worker |
+| `needs_auth` | A sign-in is missing or was refused | You sign in (Connections), then it continues by itself |
+| `retry_wait` | The provider or the network could not be used | Time: it tries again by itself |
+| `interrupted` | Stopped, or out of automatic tries after 24 hours | You press Retry |
+| `blocked` | macOS has not allowed the music folder yet | You approve folder access, then Retry |
+| `needs_review` | Some tracks are missing or failed a check | You review the files |
+| `failed` | Waiting cannot help: the account may not stream FLAC, or GoFi is not set up | You fix the cause |
+| `complete`, `canceled` | Done | Nothing |
+
+How the waiting works:
+
+- Each provider has one gate. While Deezer cannot be used, every job waits and
+  only the oldest one tries when the time is up. A Spotify problem holds
+  Spotify links only.
+- `retry_wait` comes from `gofi` exit codes 12 (network), 13 (rate limit) and
+  14 (provider), or from a sign-in check that could not reach the provider.
+  The waits are 30 seconds, 2 minutes and 10 minutes (each within 20 %), then
+  one try every 30 minutes. After 24 hours of failed tries the job is kept as
+  `interrupted` with the reason `retries_exhausted`.
+- When the provider itself names a time (`Retry-After`), the job waits until
+  then, however long. Nothing ends that wait early: no check, no new sign-in
+  and no restart. It is not counted against the 24 hours.
+- `needs_auth` starts after one recovery of a saved session did not help. The
+  Mac looks again every 15 minutes at most, or when you check connections or
+  save a session. Waiting for you is not counted against the 24 hours.
+- A restart keeps every waiting job behind its gate, with its time.
+
+In the job list a waiting job carries `reason`, `provider`, `attempt`,
+`retry_at`, `deadline` (the provider named the time) and `held_since`. These
+fields are left out when the job is not waiting, so an older build still reads
+the file.
+
 ## Operate
 
 - Keep the Mac awake, signed in and online. `caffeinate` protects an active
@@ -110,4 +155,6 @@ go build -o gofi-web ./cmd/gofi-web
 ```
 
 The tests are offline fixtures. They do not prove a live download, a cloud
-folder transfer or a provider sign-in on your machine.
+folder transfer or a provider sign-in on your machine. Some of them run small
+stand-in scripts with `python3` and `node`; a test whose tool is missing is
+skipped.

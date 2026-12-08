@@ -39,13 +39,16 @@ type Config struct {
 	Flac        string `json:"flac"`
 }
 
+// Server is the companion service. Lock order: mu, then authMu. authCheckMu
+// is taken before both and never while holding either.
 type Server struct {
 	cfg          Config
 	token        string
-	mu           sync.Mutex
-	authMu       sync.Mutex
-	authCheckMu  sync.Mutex
+	mu           sync.Mutex // jobs, previews
+	authMu       sync.Mutex // auth, checked, gates, authRunning, authDone
+	authCheckMu  sync.Mutex // one sign-in helper at a time
 	authRunning  bool
+	authDone     chan struct{}
 	libraryMu    sync.Mutex
 	libraryFiles []File
 	libraryAt    time.Time
@@ -53,10 +56,20 @@ type Server struct {
 	libraryErr   error
 	jobs         []*Job
 	previews     map[string]Preview
-	auth         map[string]any
-	authAt       time.Time
-	queue        chan *Job
+	auth         map[string]any       // the last answer about each provider; replaced, never changed in place
+	checked      map[string]time.Time // when that answer was given
+	gates        map[string]*gate     // the providers that cannot be used now
+	wake         chan struct{}        // tells the worker that a job arrived or a gate moved
 	ctx          context.Context
+
+	// The outside world, so tests can stand in for it.
+	now    func() time.Time
+	random func() float64 // jitter for the waits, in [0, 1]
+	// ask runs the sign-in helper for the providers wanted. Only those in
+	// recover may have a saved session recovered.
+	ask     func(ctx context.Context, recover, want []string) map[string]any
+	fetch   func(ctx context.Context, j *Job, stage string) fetched // one run of gofi
+	getJSON func(ctx context.Context, target, token string) (map[string]any, error)
 }
 
 func Run(ctx context.Context, configPath string) error {
@@ -114,19 +127,40 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, token: token, ctx: ctx, queue: make(chan *Job, 10), previews: map[string]Preview{}, jobs: []*Job{}}
+	s := &Server{cfg: cfg, token: token, ctx: ctx, wake: make(chan struct{}, 1), previews: map[string]Preview{}, jobs: []*Job{},
+		checked: map[string]time.Time{}, gates: map[string]*gate{}, now: time.Now, random: jitter, getJSON: curlJSON}
+	s.ask, s.fetch = s.askHelper, s.runGofi
 	if b, e := os.ReadFile(filepath.Join(cfg.StateDir, "jobs.json")); e == nil {
 		if json.Unmarshal(b, &s.jobs) != nil {
 			return nil, errors.New("job history is invalid; recover it before starting")
 		}
 		for _, j := range s.jobs {
-			if j.Status == "queued" || j.Status == "running" {
-				j.Status = "interrupted"
-				j.Message = "Mac service restarted. Review files, then retry."
+			switch j.Status {
+			case "queued", "running":
+				j.rest("interrupted", "", "Mac service restarted. Review files, then retry.")
+			case "retry_wait", "needs_auth":
+				s.regate(j)
 			}
 		}
 	}
 	return s, nil
+}
+
+// regate closes a gate again for a job that was waiting behind it when the
+// service stopped, so a restart never makes the provider hear from us sooner.
+// The one recovery counts as made.
+func (s *Server) regate(j *Job) {
+	if j.Provider == "" || j.RetryAt == nil {
+		return
+	}
+	if g := s.gates[j.Provider]; g != nil && !j.RetryAt.After(g.next) {
+		return
+	}
+	mode := "retry"
+	if j.Status == "needs_auth" {
+		mode = "auth"
+	}
+	s.gates[j.Provider] = &gate{mode: mode, next: *j.RetryAt, attempt: j.Attempt, reason: j.Reason, deadline: j.Deadline, recovered: true, gofi: true}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -153,10 +187,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && r.URL.Path == "/api/health":
 		respond(w, 200, map[string]any{"online": true, "version": "1.0.0"})
 	case r.Method == "GET" && r.URL.Path == "/api/status":
-		a, checking := s.authStatus(false)
+		a, checking := s.authStatus(checkPoll)
 		respond(w, 200, map[string]any{"online": true, "auth": a, "checking": checking, "quality": "FLAC", "destination": "iCloud Drive / Music / d-fi-music / FLAC", "origin": s.cfg.Origin})
 	case r.Method == "POST" && r.URL.Path == "/api/auth/check":
-		a, checking := s.authStatus(true)
+		a, checking := s.authStatus(checkUser)
 		respond(w, 202, map[string]any{"auth": a, "checking": checking})
 	case r.Method == "POST" && r.URL.Path == "/api/auth/deezer":
 		s.importARL(w, r)
@@ -258,70 +292,6 @@ func atomicJSON(path string, v any) error {
 	return os.Rename(f.Name(), path)
 }
 
-func (s *Server) authFreshLocked() bool {
-	ttl := 10 * time.Second
-	if authenticated(s.auth, "deezer") && authenticated(s.auth, "spotify") {
-		ttl = 5 * time.Minute
-	}
-	return s.auth != nil && time.Since(s.authAt) < ttl
-}
-
-// Provider checks can outlast the hosting proxy's request deadline. Keep the
-// HTTP status route fast and let the browser poll one background check.
-func (s *Server) authStatus(refresh bool) (map[string]any, bool) {
-	s.authMu.Lock()
-	defer s.authMu.Unlock()
-	if !s.authRunning && (refresh || !s.authFreshLocked()) {
-		s.authRunning = true
-		go func() {
-			s.checkAuth(s.ctx, refresh)
-			s.authMu.Lock()
-			s.authRunning = false
-			s.authMu.Unlock()
-		}()
-	}
-	return s.auth, s.authRunning
-}
-
-func (s *Server) checkAuth(ctx context.Context, refresh bool) map[string]any {
-	s.authCheckMu.Lock()
-	defer s.authCheckMu.Unlock()
-	s.authMu.Lock()
-	if !refresh && s.authFreshLocked() {
-		result := s.auth
-		s.authMu.Unlock()
-		return result
-	}
-	s.authMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, s.cfg.Python, "-c", authCheckProgram, s.cfg.AuthHelper, s.cfg.Repo, fmt.Sprint(refresh))
-	out, _ := cmd.Output()
-	var result map[string]any
-	if json.Unmarshal(out, &result) != nil {
-		result = map[string]any{"deezer": map[string]string{"status": "transport_error"}, "spotify": map[string]string{"status": "unknown"}}
-	}
-	s.authMu.Lock()
-	s.auth = result
-	s.authAt = time.Now()
-	s.authMu.Unlock()
-	return result
-}
-
-// Keep provider checks independent. DEEZER_ARL in a CLI child's inherited
-// environment triggers an unrelated, eager Deezer request before Cobra starts.
-// The CLI loads its repository .env after package initialization when needed.
-const authCheckProgram = `import importlib.util,json,sys,subprocess
-from pathlib import Path
-spec=importlib.util.spec_from_file_location('gofi_auth',sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-def bounded_runner(*args,**kwargs):
- kwargs['timeout']=min(kwargs.get('timeout',20),20)
- return subprocess.run(*args,**kwargs)
-report,env,_=m.prepare(sys.argv[2],refresh=sys.argv[3]=='true',spotify=False,require_lossless=True,runner=bounded_runner)
-child_env=dict(env);child_env.pop('DEEZER_ARL',None)
-report['spotify']=m.command_state(Path(sys.argv[2])/'gofi',['auth','spotify','--check'],Path(sys.argv[2]),child_env,bounded_runner)
-print(json.dumps(report))`
-
 func authenticated(a map[string]any, provider string) bool {
 	p, ok := a[provider].(map[string]any)
 	return ok && p["status"] == "authenticated"
@@ -360,15 +330,25 @@ print(json.dumps(result))`
 		fail(w, "Could not validate and save this session.")
 		return
 	}
-	s.authMu.Lock()
-	s.authAt = time.Time{}
-	s.authMu.Unlock()
+	if result["status"] == "authenticated" {
+		// The person signed in: the next check asks afresh, and the Deezer
+		// gate opens unless Deezer itself named a time to wait for.
+		s.authMu.Lock()
+		if !s.gates["deezer"].paused(s.now()) {
+			delete(s.gates, "deezer")
+		}
+		delete(s.checked, "deezer")
+		s.authMu.Unlock()
+		s.poke()
+	}
 	respond(w, 200, result)
 }
 
 func (s *Server) saveLocked() error {
 	return atomicJSON(filepath.Join(s.cfg.StateDir, "jobs.json"), s.jobs)
 }
+
+// update says what a running job is doing.
 func (s *Server) update(j *Job, status, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -383,12 +363,30 @@ func (s *Server) update(j *Job, status, message string) {
 	}
 }
 
+// end puts a job into a state it stays in until someone acts. A canceled job
+// stays canceled.
+func (s *Server) end(j *Job, status, reason, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j.Status == "canceled" {
+		return
+	}
+	j.rest(status, reason, message)
+	if e := s.saveLocked(); e != nil {
+		log.Print("Job history write failed")
+	}
+}
+
 var errProvider = errors.New("Provider unavailable. Check connections, then try again.")
+
+// errUnauthorized is a provider's 401. For Spotify it usually means the
+// short-lived access token ran out, not that the session is gone.
+var errUnauthorized = errors.New("Account session expired. Check connections.")
 
 func providerError(status int) error {
 	switch status {
 	case 401:
-		return errors.New("Account session expired. Check connections.")
+		return errUnauthorized
 	case 403:
 		return errors.New("Provider denied this item or permission. Check account access.")
 	case 404:
