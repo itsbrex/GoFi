@@ -384,6 +384,38 @@ func TestCallsGiveUpAfterTheTimeout(t *testing.T) {
 	assert.Equal(t, 1, f.count(isGateway))
 }
 
+// A command binds every API call to its signal context, so that Ctrl-C also
+// ends a call that is waiting on a silent provider.
+func TestCallsEndWhenTheBaseContextEnds(t *testing.T) {
+	waiting := make(chan struct{})
+	var once sync.Once
+	f := newFixture(t, "", func(r *http.Request) (*http.Response, error) {
+		once.Do(func() { close(waiting) })
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	SetBaseContext(ctx)
+	t.Cleanup(func() { SetBaseContext(context.Background()) })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := call(0)
+		done <- err
+	}()
+	<-waiting
+	cancel()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a call must end as soon as the command is told to stop")
+	}
+	assert.Equal(t, 1, f.count(isGateway))
+}
+
 func TestSessionCredentialsGoOnlyToDeezerHosts(t *testing.T) {
 	f := newFixture(t, "", healthy)
 	_, err := InitDeezerAPI(fixtureARL)

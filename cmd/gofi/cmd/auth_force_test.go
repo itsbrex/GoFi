@@ -1,8 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net"
 	"testing"
+
+	"github.com/d-fi/GoFi/internal/auth"
 )
 
 func TestAuthCommandsExposeForceFlags(t *testing.T) {
@@ -62,13 +67,50 @@ func TestResolveDeezerARLUsesOnlyValidatedCredentials(t *testing.T) {
 		arl, source, usedExisting, err := resolveDeezerARL(
 			false,
 			"existing",
-			func(candidate string) error { return errors.New("anonymous session") },
+			func(candidate string) error { return fmt.Errorf("%w: anonymous session", auth.ErrSessionInvalid) },
 			func() (string, string, error) { return "browser", "comet", nil },
 		)
 		if err != nil || arl != "browser" || source != "comet" || usedExisting {
 			t.Fatalf("resolveDeezerARL() = (%q, %q, %t, %v)", arl, source, usedExisting, err)
 		}
 	})
+
+	// A check that could not reach Deezer says nothing about the saved
+	// session. It must not trigger a browser search that could replace it.
+	unreachable := map[string]error{
+		"network down":   &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("network is unreachable")},
+		"timeout":        context.DeadlineExceeded,
+		"server error":   &auth.CheckStatusError{Status: 503},
+		"rate limited":   &auth.CheckStatusError{Status: 429, RetryAfter: "600"},
+		"not JSON":       errors.New("decode Deezer ARL validation response: unexpected end of JSON input"),
+		"firewall block": errors.New("validate Deezer ARL: operation not permitted"),
+	}
+	for name, checkErr := range unreachable {
+		t.Run("keeps the saved session when the check fails: "+name, func(t *testing.T) {
+			browserCalls := 0
+			arl, _, usedExisting, err := resolveDeezerARL(
+				false,
+				"existing",
+				func(candidate string) error { return checkErr },
+				func() (string, string, error) {
+					browserCalls++
+					return "browser", "comet", nil
+				},
+			)
+			if !errors.Is(err, checkErr) {
+				t.Fatalf("error = %v, want it to wrap %v", err, checkErr)
+			}
+			if errors.Is(err, auth.ErrSessionInvalid) {
+				t.Fatalf("error = %v must not call the session invalid", err)
+			}
+			if arl != "" || usedExisting {
+				t.Fatalf("resolveDeezerARL() returned (%q, %t); nothing may be offered for saving", arl, usedExisting)
+			}
+			if browserCalls != 0 {
+				t.Fatalf("browser searched %d times; a good session could have been replaced", browserCalls)
+			}
+		})
+	}
 
 	t.Run("force bypasses configured token", func(t *testing.T) {
 		validationCalls := 0

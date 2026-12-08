@@ -331,9 +331,51 @@ Specify quality with the `-q` flag:
 ./gofi -c 2 download https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
 ```
 
+### Exit codes and result file
+
+`gofi` ends with an exit code that says what kind of problem it met. Any non-zero code is a failure, so scripts that only test for zero keep working.
+
+| Code | Meaning | Worth retrying? |
+| --- | --- | --- |
+| 0 | Every requested track is present and complete | — |
+| 10 | Sign-in required (Deezer or Spotify) | No. Sign in, then run the same command again |
+| 11 | The format or an account capability is not available | No |
+| 12 | Network: the provider could not be reached | Yes, after a pause |
+| 13 | The provider asked for a pause (rate limit) | Yes, but not before the provider's deadline |
+| 14 | The provider answered with a server error | Yes, after a pause |
+| 15 | Configuration: a bad link or missing setup | No |
+| 20 | Interrupted by the machine, for example a full disk | After the cause is fixed |
+| 21 | Some tracks failed or need a look | Read the result file |
+| 130 | Stopped by Ctrl-C or SIGTERM | Run the same command again |
+
+A sign-in error, a provider deadline and a network outage stop the batch at once: no further track is started, and the message is printed once. One Ctrl-C stops every worker; nothing partial is left at a track's final name. Running the same command again skips the tracks that are already there.
+
+`gofi download --result-json FILE <url>` also writes what happened to every track. The file is written in one step at exit, on failure too.
+
+```json
+{
+  "schema": 1,
+  "source": "https://www.deezer.com/album/1234567",
+  "kind": "album",
+  "requested_quality": 9,
+  "exit_code": 21,
+  "status": "partial",
+  "tracks": [
+    {"id": "1000001", "title": "First Track", "artist": "Example Artist", "isrc": "XX0000000001", "path": "/music/Example Album/Example Artist - First Track.flac", "quality": 9, "outcome": "downloaded"},
+    {"id": "1000002", "title": "Second Track", "artist": "Example Artist", "outcome": "transient", "message": "audio transfer failed after 3 attempt(s): connection reset by peer"}
+  ]
+}
+```
+
+- `outcome` is one of `downloaded`, `linked`, `exists`, `format_fallback` (present, but in a lower quality than requested; see `quality`), `broken_existing` (a link that leads nowhere sits at the destination; it is left untouched), `not_found`, `format_unavailable`, `license`, `geo_blocked`, `auth_required`, `transient` (network, rate limit or provider error), `interrupted` (not finished because the run stopped) and `failed`.
+- `provider` names the provider when the status is `auth_required` or `rate_limited`.
+- `retry_after_at` appears only when a provider gave a deadline. It is an absolute UTC time; do not call again before it.
+- `reason` is `disk_full` when the disk ran out of space.
+
 ## Troubleshooting
 
-- Run `./gofi auth spotify --check` for a noninteractive Spotify diagnostic. Run `./gofi auth spotify` only when it reports that authorization is required.
+- Run `./gofi auth spotify --check` for a noninteractive Spotify diagnostic. Run `./gofi auth spotify` only when it reports that authorization is required (exit code 10). A timeout or a server error (exit codes 12 and 14) leaves the stored sign-in unchanged and is not fixed by signing in again.
+- `./gofi auth deezer` checks the saved session first. When Deezer cannot be reached it says so, exits with code 12 and leaves the saved session alone; it searches your browsers only after Deezer has rejected the saved session.
 - If downloads fail, try increasing the log level with `-l debug` for more information
 - ARL tokens expire periodically, so you may need to obtain a new one if you haven't used the tool in a while
 

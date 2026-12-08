@@ -3,6 +3,7 @@ package spotify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -44,6 +45,13 @@ var (
 	state = uuid.NewString()
 )
 
+// ErrNoToken means no Spotify sign-in is stored yet.
+var ErrNoToken = errors.New("spotify token not found, authentication required")
+
+// defaultRequestTimeout bounds one request to Spotify: a token refresh or an
+// API call. A silent provider is a network problem, not a reason to wait forever.
+const defaultRequestTimeout = 30 * time.Second
+
 // AuthService handles Spotify OAuth2 authentication.
 type AuthService struct {
 	authenticator *spotifyauth.Authenticator
@@ -52,6 +60,8 @@ type AuthService struct {
 	server        *http.Server
 	configDir     string
 	tokenPath     string
+	// requestTimeout overrides defaultRequestTimeout when it is not zero.
+	requestTimeout time.Duration
 }
 
 type persistingTokenSource struct {
@@ -140,6 +150,14 @@ func (s *AuthService) clientFromToken(ctx context.Context, token *oauth2.Token) 
 		return nil, fmt.Errorf("spotify OAuth configuration is missing")
 	}
 
+	// Every request to Spotify gets a time limit. The limit travels with the
+	// HTTP client, so it also covers refreshes made long after this call.
+	timeout := s.requestTimeout
+	if timeout == 0 {
+		timeout = defaultRequestTimeout
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: timeout})
+
 	source := &persistingTokenSource{
 		source:  s.oauthConfig.TokenSource(ctx, token),
 		current: token,
@@ -147,7 +165,9 @@ func (s *AuthService) clientFromToken(ctx context.Context, token *oauth2.Token) 
 	}
 	refreshed, err := source.Token()
 	if err != nil {
-		return nil, fmt.Errorf("spotify token refresh failed; run 'gofi auth spotify': %w", err)
+		// The caller decides what to advise: only a rejected grant needs a new
+		// sign-in. A timeout or a server error does not.
+		return nil, fmt.Errorf("spotify token refresh failed: %w", err)
 	}
 
 	httpClient := oauth2.NewClient(ctx, oauth2.ReuseTokenSource(refreshed, source))
@@ -418,7 +438,7 @@ func (s *AuthService) GetClient(ctx context.Context) (*spotify.Client, error) {
 
 	if token == nil {
 		// No token exists, authentication is required.
-		return nil, fmt.Errorf("spotify token not found, authentication required (run 'gofi auth spotify')")
+		return nil, fmt.Errorf("%w (run 'gofi auth spotify')", ErrNoToken)
 	}
 
 	client, err := s.clientFromToken(ctx, token)
