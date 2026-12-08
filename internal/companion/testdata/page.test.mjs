@@ -79,10 +79,12 @@ export async function boot({ api, stored = {}, hash = '', storageFull = false })
     $, calls, timers, storage, document, window,
     // fire runs the page's listeners for an event, then lets the page finish.
     async fire(target, type, event = {}) { for (const fn of target.listeners[type] || []) fn({ type, target, preventDefault() {}, ...event }); await settle(); },
-    // click presses a button inside the job list.
+    // clickJob presses a button inside the job list. It says whether the page took the press for itself.
     async clickJob(action, id) {
       const button = { dataset: { jobAction: action, id }, disabled: false, closest: selector => (selector === '[data-job-action]' ? button : new Node()) };
-      await this.fire($('jobs'), 'click', { target: button });
+      let taken = false;
+      await this.fire($('jobs'), 'click', { target: button, preventDefault() { taken = true; } });
+      return taken;
     },
     // runTimer fires the newest waiting timer with this delay, as the browser would later.
     async runTimer(ms) { const at = timers.findLastIndex(timer => timer.ms === ms); assert(at >= 0, `no timer of ${ms} ms is waiting`); const [timer] = timers.splice(at, 1); timer.fn(); await settle(); },
@@ -91,7 +93,7 @@ export async function boot({ api, stored = {}, hash = '', storageFull = false })
 }
 
 export function job(fields) {
-  return { id: 'job', key: 'key-0000-0000-0000', status: 'queued', message: '', matched: 0, total: 1, files: [], created_at: '2026-12-06T12:00:00Z', updated_at: '2026-12-06T12:00:00Z',
+  return { id: 'job', key: 'key-0000-0000-0000', status: 'queued', message: '', matched: 0, total: 1, file_count: 0, created_at: '2026-12-06T12:00:00Z', updated_at: '2026-12-06T12:00:00Z',
     preview: { title: 'Song', artist: 'Artist', cover: '', total: 1, source: { service: 'deezer', kind: 'track', id: '1', url: 'https://www.deezer.com/track/1' } }, ...fields };
 }
 
@@ -422,4 +424,169 @@ test('Cancel stops the job on the Mac', async () => {
   await page.clickJob('cancel', 'job');
   assert.deepEqual(posts(page), [['/jobs/job/cancel', {}]]);
   assert.equal(page.sent('GET', '/jobs').length, loads + 1, 'the list is read again');
+});
+
+// The job list is a short one. The Mac sends it again only when it changed, and the files of a job only when asked.
+
+// A Mac that tags its job list. `now()` gives the list and its tag; a page that names that tag is told "unchanged".
+const tagging = (now, more = () => undefined) => mac([], (method, path, body, headers) => {
+  const special = more(method, path, body, headers);
+  if (special !== undefined || method !== 'GET' || path !== '/jobs') return special;
+  const { tag, jobs } = now();
+  return headers['If-None-Match'] === tag ? { status: 304 } : { status: 200, body: jobs, headers: { etag: tag } };
+});
+const lists = page => page.sent('GET', '/jobs');
+const named = call => call.headers['If-None-Match'];
+const refresh = page => page.fire(page.$('refreshJobs'), 'click');
+const reads = page => page.sent('GET', '/jobs/job').length;
+const savedJob = fields => job({ status: 'complete', message: 'Saved to iCloud.', ...fields });
+const one = { id: 'f1', name: 'Artist - One.flac' }, two = { id: 'f2', name: 'Artist - Two.flac' };
+// A Mac that gives the files of the job "job" when asked for that job.
+const filing = (jobs, whole) => mac(jobs, (method, path) => (method === 'GET' && path === '/jobs/job' ? whole() : undefined));
+
+test('the page names the job list it holds, and an unchanged list is not sent again', async () => {
+  let now = { tag: '"one"', jobs: [job()] };
+  const page = await boot({ api: tagging(() => now) });
+  assert.equal(named(lists(page)[0]), undefined, 'the first request names no list');
+  await refresh(page);
+  assert.equal(named(lists(page).at(-1)), '"one"');
+  assert.match(card(page, 'Song'), /Queued/, 'the list the page holds is still shown');
+  // A changed list comes in full, and its tag is the one named from then on.
+  now = { tag: '"two"', jobs: [savedJob()] };
+  await refresh(page);
+  assert.match(card(page, 'Song'), /Saved/);
+  await refresh(page);
+  assert.equal(named(lists(page).at(-1)), '"two"');
+  assert.ok(page.calls.filter(call => call.path !== '/jobs').every(call => named(call) === undefined), 'only the job list is asked for this way');
+});
+
+test('a list that did not change is not drawn again, and the library is not read again', async () => {
+  const now = { tag: '"one"', jobs: [savedJob()] };
+  const page = await boot({ api: tagging(() => now) });
+  const library = () => page.calls.filter(call => call.path.startsWith('/library')).length;
+  const before = library();
+  page.$('jobs').innerHTML = 'drawn once';
+  await refresh(page);
+  await refresh(page);
+  assert.equal(library(), before, 'the library is read when a download completes, not on every look at the Mac');
+  assert.equal(page.$('jobs').innerHTML, 'drawn once');
+});
+
+test('an unchanged list is still an answer from the Mac: what waits on this device is sent', async () => {
+  let up = false, now = { tag: '"one"', jobs: [] };
+  const page = await boot({ api: tagging(() => now, (method, path, body) => {
+    if (method === 'POST' && path === '/preview') return fresh;
+    if (method !== 'POST' || path !== '/jobs') return undefined;
+    if (!up) return 'offline';
+    now = { tag: '"two"', jobs: [freshJob({ key: body.key })] };
+    return { status: 202, body: now.jobs[0] };
+  }) });
+  await save(page);
+  assert.deepEqual(pendingIn(page).map(item => item.title), ['Fresh']);
+  up = true;
+  await refresh(page);
+  const tail = page.calls.slice(-3);
+  assert.deepEqual(tail.map(call => `${call.method} ${call.path}`), ['GET /jobs', 'POST /jobs', 'GET /jobs']);
+  assert.equal(named(tail[0]), '"one"', 'the Mac answered "unchanged"');
+  assert.deepEqual(pendingIn(page), []);
+  assert.match(card(page, 'Fresh'), /Queued/);
+});
+
+test('a tag the Mac no longer sends is forgotten', async () => {
+  let tagged = true;
+  const page = await boot({ api: mac([], (method, path) => (method === 'GET' && path === '/jobs' ? { status: 200, body: [job()], headers: tagged ? { etag: '"one"' } : {} } : undefined)) });
+  tagged = false;
+  await refresh(page);
+  assert.equal(named(lists(page).at(-1)), '"one"');
+  await refresh(page);
+  assert.equal(named(lists(page).at(-1)), undefined);
+});
+
+test('the saved files of a job are read when the person opens their list', async () => {
+  const jobs = [savedJob({ matched: 2, total: 2, file_count: 2 }), job({ id: 'none', preview: { ...job().preview, title: 'Empty' } })];
+  const page = await boot({ api: filing(jobs, () => ({ ...jobs[0], files: [one, { id: 'f2', name: 'Artist - <Two>.flac' }] })) });
+  // The heading of the list is what the person presses: the page finds the job by it.
+  assert.match(card(page, 'Song'), /<details class="job-files"><summary data-job-action="files" data-id="job">Saved files \(2\)<\/summary><\/details>/);
+  assert.doesNotMatch(card(page, 'Empty'), /job-files/, 'a job that saved nothing has no list');
+  assert.equal(reads(page), 0, 'nothing is read before the person asks');
+  assert.equal(await page.clickJob('files', 'job'), true, 'the page opens the list itself');
+  assert.equal(reads(page), 1);
+  assert.match(card(page, 'Song'), /<details class="job-files" open><summary[^>]*>Saved files \(2\)<\/summary><a href="\/api\/files\/f1" download>Artist - One\.flac ↓<\/a>/);
+  assert.match(card(page, 'Song'), /Artist - &lt;Two&gt;\.flac/, 'a file name is text, never markup');
+  // Closed, then opened again: nothing is read twice.
+  await page.clickJob('files', 'job');
+  assert.match(card(page, 'Song'), /<details class="job-files"><summary/);
+  assert.doesNotMatch(card(page, 'Song'), /Artist - One/);
+  await page.clickJob('files', 'job');
+  assert.match(card(page, 'Song'), /Artist - One\.flac/);
+  assert.equal(reads(page), 1);
+});
+
+test('an open list says that its files are on their way, and a read that failed is tried again when the list is opened again', async () => {
+  const done = savedJob({ file_count: 1 });
+  let answer;
+  const page = await boot({ api: filing([done], () => new Promise(resolve => { answer = resolve; })) });
+  await page.clickJob('files', 'job');
+  assert.match(card(page, 'Song'), /<details class="job-files" open>.*Reading the list of files…/);
+  await page.clickJob('files', 'job');
+  await page.clickJob('files', 'job');
+  assert.equal(reads(page), 1, 'a read that is on its way is not started twice');
+  answer('offline');
+  await settle();
+  assert.match(card(page, 'Song'), /<details class="job-files" open>.*Cannot reach your Mac/);
+  await page.clickJob('files', 'job');
+  await page.clickJob('files', 'job');
+  assert.equal(reads(page), 2);
+  answer({ ...done, files: [one] });
+  await settle();
+  assert.match(card(page, 'Song'), /Artist - One\.flac/);
+  assert.doesNotMatch(card(page, 'Song'), /Cannot reach your Mac/);
+});
+
+test('an open list stays open when the job list is drawn again, and the files of a job that changed are read again', async () => {
+  const done = job({ status: 'needs_review', message: 'Verified 1 of 2 tracks.', file_count: 1 });
+  let jobs = [done], files = [one];
+  const page = await boot({ api: filing(() => jobs, () => ({ ...jobs.at(-1), files })) });
+  await page.clickJob('files', 'job');
+  // Another job arrives: the list is drawn again.
+  jobs = [job({ id: 'new', preview: { ...job().preview, title: 'New' } }), done];
+  await refresh(page);
+  assert.match(card(page, 'New'), /Queued/);
+  assert.match(card(page, 'Song'), /<details class="job-files" open>.*Artist - One\.flac/);
+  assert.equal(reads(page), 1, 'the job did not change: its files are not read again');
+  // A retry saved the second track.
+  files = [one, two];
+  jobs = [jobs[0], { ...done, status: 'complete', file_count: 2, updated_at: '2026-12-06T13:00:00Z' }];
+  await refresh(page);
+  assert.equal(reads(page), 2);
+  assert.match(card(page, 'Song'), /Saved files \(2\).*Artist - Two\.flac/);
+});
+
+test('an open list whose job left the history asks for nothing', async () => {
+  let jobs = [savedJob({ file_count: 1 })];
+  const page = await boot({ api: filing(() => jobs, () => ({ ...jobs[0], files: [one] })) });
+  await page.clickJob('files', 'job');
+  jobs = [job({ id: 'new', preview: { ...job().preview, title: 'New' } })];
+  await refresh(page);
+  assert.match(card(page, 'New'), /Queued/);
+  assert.equal(reads(page), 1);
+});
+
+test('a Mac that still sends the files with the list has them shown without another request', async () => {
+  const page = await boot({ api: mac([savedJob({ file_count: undefined, files: [one] })]) });
+  assert.match(card(page, 'Song'), /Saved files \(1\)/);
+  assert.doesNotMatch(card(page, 'Song'), /Artist - One/, 'a closed list holds nothing');
+  await page.clickJob('files', 'job');
+  assert.match(card(page, 'Song'), /<a href="\/api\/files\/f1" download>Artist - One\.flac ↓<\/a>/);
+  assert.equal(reads(page), 0);
+  assert.deepEqual(posts(page), [], 'opening a list changes nothing on the Mac');
+});
+
+test('an error shown before the first list goes away when the Mac answers with an empty list', async () => {
+  let up = false;
+  const page = await boot({ api: (...call) => (up ? mac([])(...call) : 'offline') });
+  assert.match(page.$('jobs').kids[0].textContent, /Cannot reach your Mac/);
+  up = true;
+  await refresh(page);
+  assert.match(page.$('jobs').innerHTML, /Nothing in the queue/);
 });

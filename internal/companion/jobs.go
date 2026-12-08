@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,9 +74,24 @@ type Job struct {
 // At most this many jobs are still to be done at one time.
 const queueLimit = 10
 
+// The history holds this many jobs. When it is over, the oldest jobs at rest
+// make room.
+const historyLimit = 200
+
+// A stopped download keeps its folder this long, so that Retry continues
+// where the download stopped. Then the folder goes. The job stays in the
+// history, and a later Retry starts over.
+const stageRetention = 7 * 24 * time.Hour
+
+// keptNote tells the person how long the tracks of a stopped download stay.
+var keptNote = fmt.Sprintf("Completed files are kept for %d days.", stageRetention/(24*time.Hour))
+
 func waiting(status string) bool {
 	return status == "queued" || status == "retry_wait" || status == "needs_auth"
 }
+
+// active reports whether a job is still to be done: it runs or it waits.
+func active(status string) bool { return status == "running" || waiting(status) }
 
 // providers names the accounts a job needs: Deezer for the audio, and Spotify
 // too when the link is a Spotify link.
@@ -156,7 +172,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 				fail(w, "Request ID already belongs to another download.")
 				return
 			}
-			respond(w, 200, j)
+			respond(w, 200, brief(j))
 			s.mu.Unlock()
 			return
 		}
@@ -182,21 +198,85 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		fail(w, "Could not save this job. Nothing was started.")
 		return
 	}
-	respond(w, 202, j)
+	respond(w, 202, brief(j))
 	s.mu.Unlock()
 	s.poke()
+}
+
+// summary is a job as the job list carries it: all that a card shows. The
+// tracks and the saved files are left out, and the files are counted. They
+// can be thousands, and the page asks for the list every few seconds.
+type summary struct {
+	*Job
+	Preview   summaryPreview `json:"preview"`
+	Files     *struct{}      `json:"files,omitempty"` // takes the place of the job's files, and is never set
+	FileCount int            `json:"file_count"`
+}
+
+type summaryPreview struct {
+	Preview
+	Tracks *struct{} `json:"tracks,omitempty"` // takes the place of the preview's tracks, and is never set
+}
+
+// brief is a job as the job list carries it. It is also the answer to a
+// request that makes or changes a job: the page asked for no tracks.
+func brief(j *Job) summary {
+	return summary{Job: j, Preview: summaryPreview{Preview: j.Preview}, FileCount: len(j.Files)}
+}
+
+// listJobs answers the job list. The answer names itself with a tag. A page
+// that sends the tag of the list it has gets 304 and no list while nothing
+// changed.
+func (s *Server) listJobs(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	list := make([]summary, len(s.jobs))
+	for n, j := range s.jobs {
+		list[n] = brief(j)
+	}
+	body, e := json.Marshal(list)
+	s.mu.Unlock()
+	if e != nil {
+		respond(w, 500, map[string]string{"error": "Could not read the job list."})
+		return
+	}
+	sum := sha256.Sum256(body)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:16])+`"`)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(body))
+}
+
+// showJob answers one job in full: with its tracks and its saved files. That
+// can be a megabyte, so it is sent after the lock is given back: a phone that
+// reads slowly holds nothing up.
+func (s *Server) showJob(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/jobs/")
+	var body []byte
+	s.mu.Lock()
+	for _, j := range s.jobs {
+		if j.ID == id {
+			body, _ = json.Marshal(j)
+			break
+		}
+	}
+	s.mu.Unlock()
+	if body == nil {
+		respond(w, 404, map[string]string{"error": "Download not found."})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(body)
 }
 
 // activeLocked counts the jobs that are still to be done. One that waits for
 // a sign-in or for its next try is among them.
 func (s *Server) activeLocked() int {
-	active := 0
+	count := 0
 	for _, j := range s.jobs {
-		if j.Status == "running" || waiting(j.Status) {
-			active++
+		if active(j.Status) {
+			count++
 		}
 	}
-	return active
+	return count
 }
 
 // retryJob puts a stopped job back in the queue: the same job and the same
@@ -218,8 +298,8 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case j == nil:
 		respond(w, 404, map[string]string{"error": "Download not found."})
-	case j.Status == "running" || waiting(j.Status) || j.Status == "complete":
-		respond(w, 200, j)
+	case active(j.Status) || j.Status == "complete":
+		respond(w, 200, brief(j))
 	case j.cancel != nil:
 		// A canceled run takes a moment to stop, and would end the new one.
 		respond(w, 409, map[string]string{"error": "This download is still stopping. Retry in a moment."})
@@ -236,7 +316,7 @@ func (s *Server) retryJob(w http.ResponseWriter, r *http.Request) {
 			fail(w, "Could not save this retry. Nothing was started.")
 			return
 		}
-		respond(w, 200, j)
+		respond(w, 200, brief(j))
 		s.poke()
 	}
 }
@@ -247,14 +327,14 @@ func (s *Server) cancelJob(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	for _, j := range s.jobs {
 		if j.ID == id {
-			if j.Status == "running" || waiting(j.Status) {
-				j.rest("canceled", "", "Canceled. Completed files are preserved.")
+			if active(j.Status) {
+				j.rest("canceled", "", "Canceled. "+keptNote)
 				if j.cancel != nil {
 					j.cancel()
 				}
 				_ = s.saveLocked()
 			}
-			respond(w, 200, j)
+			respond(w, 200, brief(j))
 			return
 		}
 	}
@@ -286,6 +366,7 @@ func (s *Server) step() bool {
 }
 
 func (s *Server) advance() (bool, time.Duration) {
+	s.tidy()
 	s.mu.Lock()
 	j, wait := s.next()
 	s.mu.Unlock()
@@ -294,6 +375,76 @@ func (s *Server) advance() (bool, time.Duration) {
 	}
 	s.runJob(j)
 	return true, 0
+}
+
+// tidy keeps the history and the download folders from growing forever. Only
+// the worker calls it, between two runs, so no run is under way.
+//
+// The folder of a complete job goes: its tracks are in the music folder. A
+// job at rest loses its folder after stageRetention and stays in the history.
+// When the history is over its limit, the oldest jobs at rest leave it, each
+// one only when its folder is gone. A job that is still to be done keeps its
+// place and its folder.
+func (s *Server) tidy() {
+	s.mu.Lock()
+	over := len(s.jobs) - historyLimit
+	kept := make([]*Job, 0, len(s.jobs))
+	var stale []string
+	stuck := false
+	for _, j := range slices.Backward(s.jobs) { // Oldest first.
+		switch {
+		case active(j.Status):
+		case over > 0:
+			// The folder goes while the job cannot be retried: under the lock.
+			if s.clear(j.ID) {
+				over--
+				continue
+			}
+			stuck = true
+		case j.Status == "complete" || time.Since(j.UpdatedAt) > stageRetention:
+			stale = append(stale, j.ID)
+		}
+		kept = append(kept, j)
+	}
+	if len(kept) < len(s.jobs) {
+		slices.Reverse(kept)
+		s.jobs = kept
+		if e := s.saveLocked(); e != nil {
+			log.Print("Job history write failed")
+		}
+	}
+	s.mu.Unlock()
+	for _, id := range stale {
+		if !s.clear(id) {
+			stuck = true
+		}
+	}
+	if stuck {
+		log.Print("Download folder cleanup failed")
+	}
+}
+
+// A job ID this service made: 16 random bytes as hex.
+var madeID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+// stage names the download folder of a job. Only an ID this service made
+// names one: the job file is data, and no path is built from it unchecked.
+func (s *Server) stage(id string) (string, bool) {
+	if !madeID.MatchString(id) {
+		return "", false
+	}
+	return filepath.Join(s.cfg.StateDir, "downloads", id), true
+}
+
+// clear removes a job's download folder and the result file gofi leaves
+// beside it. It reports whether nothing of them is left. Links in the folder
+// are removed as links: the tracks they point to, in the music folder, stay.
+func (s *Server) clear(id string) bool {
+	stage, ours := s.stage(id)
+	if !ours {
+		return true // Such a job has no folder.
+	}
+	return os.RemoveAll(stage) == nil && os.RemoveAll(stage+".result.json") == nil
 }
 
 // next finds the oldest waiting job that no closed gate holds. On the way it
@@ -311,7 +462,7 @@ func (s *Server) next() (*Job, time.Duration) {
 			continue
 		}
 		if s.spentLocked(j, now) {
-			j.rest("interrupted", "retries_exhausted", "Tried for 24 hours without luck. Completed files are preserved. Retry when you are ready.")
+			j.rest("interrupted", "retries_exhausted", "Tried for 24 hours without luck. "+keptNote+" Retry when you are ready.")
 			changed = true
 			continue
 		}
@@ -446,8 +597,8 @@ func (s *Server) runJob(j *Job) {
 	if !s.signedIn(ctx, j, names, checkJob) {
 		return
 	}
-	stage := filepath.Join(s.cfg.StateDir, "downloads", j.ID)
-	if os.MkdirAll(stage, 0700) != nil {
+	stage, ours := s.stage(j.ID)
+	if !ours || os.MkdirAll(stage, 0700) != nil {
 		s.end(j, "failed", "", "Could not create a download folder.")
 		return
 	}
@@ -492,13 +643,13 @@ func (s *Server) runJob(j *Job) {
 		return
 	case failure.ExitInterrupted:
 		if got.reason() == "disk_full" {
-			s.end(j, "interrupted", "disk_full", "Your Mac is out of disk space. Free some space, then retry. Completed files are preserved.")
+			s.end(j, "interrupted", "disk_full", "Your Mac is out of disk space. Free some space, then retry. "+keptNote)
 			return
 		}
-		s.end(j, "interrupted", got.reason(), "Download interrupted. Completed files are preserved.")
+		s.end(j, "interrupted", got.reason(), "Download interrupted. "+keptNote)
 		return
 	case failure.ExitSignal:
-		s.end(j, "interrupted", "stopped", "Download stopped. Completed files are preserved.")
+		s.end(j, "interrupted", "stopped", "Download stopped. "+keptNote)
 		return
 	}
 	// gofi got a real answer from its providers: they can be used again.
@@ -625,7 +776,7 @@ func (s *Server) signedIn(ctx context.Context, j *Job, names []string, mode int)
 // cut ends a run that was stopped: by the person, who canceled the job, or
 // together with the service.
 func (s *Server) cut(j *Job) {
-	s.end(j, "interrupted", "interrupted", "Download interrupted. Completed files are preserved.")
+	s.end(j, "interrupted", "interrupted", "Download interrupted. "+keptNote)
 }
 
 // fetched is how one run of gofi ended.

@@ -134,12 +134,14 @@ How the waiting works:
 - A restart keeps the queue. A job that was `queued` stays queued and runs. A
   waiting job stays behind its gate, with its time. The job that was running
   becomes `interrupted` with the reason `service_restarted`: the tracks it had
-  finished stay in its folder, and Retry continues it.
+  finished stay in its folder for 7 days, and Retry continues it.
 
 **Retry** continues the same job (`POST /api/jobs/{id}/retry`): the same entry
 and the same folder, so a track that is already downloaded is not fetched
-again. It puts an `interrupted`, `failed`, `needs_review`, `blocked` or
-`canceled` job back in the queue. A job that is still to be done, or complete,
+again. After 7 days the folder is gone and Retry starts the download over (see
+"The job list, the history and the download folders"). It puts an
+`interrupted`, `failed`, `needs_review`, `blocked` or `canceled` job back in
+the queue. A job that is still to be done, or complete,
 is answered as it is, so a second tap, or a tap whose answer was lost, changes
 nothing and never makes a second job. A retry opens no gate: the job waits for
 its provider like every other job. Each job can be retried once per minute, and
@@ -150,6 +152,41 @@ In the job list a waiting job carries `reason`, `provider`, `attempt`,
 fields are left out when the job is not waiting, so an older build still reads
 the file.
 
+## The job list, the history and the download folders
+
+The page reads the job list (`GET /api/jobs`) every 2.5 seconds while a
+download is queued or running, and every 15 seconds otherwise. The answer is
+kept small:
+
+- An entry has what a card shows. It has no track list and no file list.
+  `file_count` says how many files the job saved.
+- `GET /api/jobs/{id}` answers one job in full. The page reads it when you
+  open **Saved files**.
+- The answer carries an `ETag`. The page sends it back (`If-None-Match`).
+  While nothing changed, the Mac answers `304` and sends no list. Your proxy
+  must pass both headers through; a weak tag (`W/"…"`) is fine. Without them
+  the page still works and gets the small list each time.
+- A request that makes, retries or cancels a job is answered with the entry
+  of that job, not with its tracks.
+
+The Mac does not keep everything forever:
+
+- The download folder of a `complete` job is removed at once. Its tracks are
+  in the music folder.
+- A job that stopped (`interrupted`, `canceled`, `failed`, `needs_review`,
+  `blocked`) keeps its download folder for 7 days, counted from the time it
+  stopped. Retry within that time continues where the download stopped. Then
+  the folder is removed. The job stays in the history, and Retry starts the
+  download over.
+- A job that is still to be done keeps its folder, however long it waits.
+- The history holds 200 jobs. When there are more, the oldest jobs that are
+  not still to be done leave it, each one together with its download folder.
+- This removes download folders only. It removes nothing from the music
+  folder.
+
+The job file (`jobs.json`) has the same fields as before, so an older build
+still reads it.
+
 ## Downloads kept on your device
 
 The page writes a download down in the browser before it sends it
@@ -159,9 +196,9 @@ page in its place), the download is shown as **Pending** in Activity and stays
 on the device.
 
 - It is sent again with the same request key when the page opens, comes back
-  into view or back online, and each time the page reads the Mac's list (every
-  15 seconds while it is open). The same key means the Mac makes one job for
-  it, however often it is sent.
+  into view or back online, and each time the page reads the Mac's list (at
+  least every 15 seconds while it is open). The same key means the Mac makes
+  one job for it, however often it is sent.
 - The Mac keeps a preview for 30 minutes. After that the page looks the link
   up again by itself. You enter nothing again.
 - When the Mac refuses a re-send (a full queue, for example), the card shows
