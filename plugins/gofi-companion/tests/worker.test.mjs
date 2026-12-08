@@ -24,8 +24,9 @@ await chmod(join(repo, 'gofi'), 0o700);
 await writeFile(process.env.GOFI_PYTHON, `#!/bin/sh
 printf '%s\\n' "$2" >> "$GOFI_REPO/starts"
 if [ -f "$GOFI_REPO/hang" ]; then sleep 300 & echo $! > "$GOFI_REPO/grandchild"; wait; fi
+started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 sleep "$(cat "$GOFI_REPO/delay" 2>/dev/null || echo 0.2)"
-if [ -f "$GOFI_REPO/report" ]; then cat "$GOFI_REPO/report"; else printf '{"status":"verified_new_files","outcome":{"state":"verified"},"files":[],"timings":{"gofi_started_at":"%s"}}\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; fi
+if [ -f "$GOFI_REPO/report" ]; then cat "$GOFI_REPO/report"; else printf '{"status":"verified_new_files","outcome":{"state":"verified"},"files":[],"timings":{"gofi_started_at":"%s"}}\\n' "$started"; fi
 `);
 await chmod(process.env.GOFI_PYTHON, 0o700);
 after(async () => { await rm(home, { recursive: true, force: true }); });
@@ -44,6 +45,8 @@ async function until(check, ms = 8000) {
 const settled = id => until(async () => { const r = await invoke('job_status', { job_id: id }); return ['running', 'queued'].includes(r.status) ? null : r; });
 
 test('a running job reports its worker and a heartbeat; the lock is freed at the end', async () => {
+  // The helper runs for a second, so that a slow machine still sees the job while it runs.
+  await writeFile(join(repo, 'delay'), '1');
   const job = await invoke('download_start', { url: track(1) });
   assert.equal(job.status, 'running');
   const live = await until(async () => { const r = await invoke('job_status', { job_id: job.job_id }); return r.heartbeat_at ? r : null; });
@@ -56,6 +59,7 @@ test('a running job reports its worker and a heartbeat; the lock is freed at the
   // PB7: with nothing to wait for, GoFi starts within a second of the request being accepted.
   const wait = Date.parse(done.result.timings.gofi_started_at) + 999 - Date.parse(done.accepted_at);
   assert(wait < 2000, `accept to start took about ${wait} ms`);
+  await rm(join(repo, 'delay'));
 });
 
 test('G2: a second link is queued and started by the first worker when it ends', async () => {
