@@ -126,10 +126,11 @@ func (w *world) download(j *Job, stage string) {
 	}
 }
 
-// add previews a link and asks for its download, as the page does.
-func (w *world) add(link string) *Job {
+// add previews a link and asks for its download, as the page does. A link
+// with track titles is an album of these tracks.
+func (w *world) add(link string, tracks ...string) *Job {
 	w.t.Helper()
-	r := w.post(link)
+	r := w.post(link, tracks...)
 	if r != 202 {
 		w.t.Fatalf("job refused: %d", r)
 	}
@@ -138,15 +139,23 @@ func (w *world) add(link string) *Job {
 	return w.s.jobs[0]
 }
 
-func (w *world) post(link string) int {
+func (w *world) post(link string, tracks ...string) int {
 	w.t.Helper()
 	source, e := parseSource(link)
 	if e != nil {
 		w.t.Fatal(e)
 	}
 	title := "Song " + source.ID
+	p := Preview{Source: source, Title: title, Tracks: []Track{{ID: source.ID, Title: title, Artist: "Artist"}}, At: time.Now()}
+	if len(tracks) > 0 {
+		p.Title, p.Tracks = "Album "+source.ID, nil
+		for _, track := range tracks {
+			p.Tracks = append(p.Tracks, Track{ID: track, Title: track, Artist: "Artist"})
+		}
+	}
+	p.Total = len(p.Tracks)
 	w.s.mu.Lock()
-	w.s.previews[source.URL] = Preview{Source: source, Title: title, Tracks: []Track{{ID: source.ID, Title: title, Artist: "Artist"}}, Total: 1, At: time.Now()}
+	w.s.previews[source.URL] = p
 	w.s.mu.Unlock()
 	w.keys++
 	body := fmt.Sprintf(`{"url":%q,"key":"request-number-%04d"}`, source.URL, w.keys)
