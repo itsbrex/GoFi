@@ -153,6 +153,14 @@ gofi --version
    - Progress bars update at 10 FPS (100ms interval) for smooth rendering
    - Each concurrent download gets its own fixed progress bar line (no overlapping output)
 
+8. **Failures, exit codes and what is shown**:
+   - `internal/failure` sorts an error into a class (sign-in, capability, network, rate limit, provider, configuration, interrupted and so on) and names the provider. The class sets the exit code and the outcome in the result file (`cmd/gofi/cmd/run_result.go`; table in `README.md`).
+   - Wrap errors with `%w`, never `%v`: the class is found with `errors.Is` and `errors.As`.
+   - `request.Refused(status, header)` reads the HTTP status of an answer as a failure: `*request.RateLimitError` with the provider's deadline for 429, `*request.StatusError` for any other error status. `request.ErrBadAnswer` is an answer that cannot be read. Every Deezer call reads its status this way; a new call must too.
+   - `internal/redact` cuts links down before they are shown or recorded. A session id or a signed link must never reach an error text, a log line, the screen or the result file. Log through `logger`: it cuts every line.
+   - `internal/safefile` writes a file under a hidden temporary name and renames it when it is complete.
+   - A folder named by a provider (artist, album, playlist) is made by `downloadBatch(ctx, jobs, base, name, …)` in `cmd/gofi/cmd/batch.go`, which keeps it inside the output folder. Do not join a provider's name to a path anywhere else.
+
 ### Data Flow
 
 #### For Spotify URLs:

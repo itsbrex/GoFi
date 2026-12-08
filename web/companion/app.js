@@ -21,7 +21,11 @@ async function api(path, body, timeout = 30000, held) {
     if (held && response.status === 304) return null;
     if (!(response.headers.get('content-type') || '').includes('application/json')) throw away('Connection needs attention. Reload to sign in, or check that your Mac is awake.');
     const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(data.error || 'Could not complete this request.'), { code: data.code });
+    if (!response.ok) {
+      // The Mac may say when a wait is over.
+      const until = Date.parse(data.retry_at);
+      throw Object.assign(new Error((data.error || 'Could not complete this request.') + (until ? ` Try again after ${when(until)}.` : '')), { code: data.code });
+    }
     if (held) held.tag = response.headers.get('etag') || '';
     return data;
   } catch (error) {
@@ -113,9 +117,9 @@ $('pasteButton').addEventListener('click', async () => {
   try { $('sourceURL').value = await navigator.clipboard.readText(); $('sourceURL').dispatchEvent(new Event('input')); $('sourceURL').focus(); }
   catch { message('formMessage', 'Tap the link field, then use your device’s Paste command.'); $('sourceURL').focus(); }
 });
-$('sourceURL').addEventListener('input', () => { state.preview = null; $('preview').hidden = true; message('formMessage', ''); });
+$('sourceURL').addEventListener('input', () => { state.preview = null; $('preview').hidden = true; $('keepLink').hidden = true; message('formMessage', ''); });
 $('linkForm').addEventListener('submit', async event => {
-  event.preventDefault(); const button = $('previewButton'); button.disabled = true; button.textContent = 'Finding music…'; message('formMessage', ''); $('preview').hidden = true;
+  event.preventDefault(); const button = $('previewButton'); button.disabled = true; button.textContent = 'Finding music…'; message('formMessage', ''); $('preview').hidden = true; $('keepLink').hidden = true;
   const submittedURL = $('sourceURL').value.trim();
   try {
     const result = await api('/preview', { url: submittedURL }, 100000);
@@ -129,21 +133,36 @@ $('linkForm').addEventListener('submit', async event => {
     $('previewTrackList').hidden = result.total === 1; $('previewTrackList').open = false;
     $('downloadButton').disabled = false; $('downloadButton').innerHTML = 'Save to iCloud <span aria-hidden="true">↓</span>';
     $('preview').hidden = false; setOnline(true);
-  } catch (err) { state.preview = null; message('formMessage', err.message); }
+  } catch (err) {
+    state.preview = null; message('formMessage', err.message);
+    // The link could not be looked up now. Unless the Mac says that it never takes this link, the person may keep it for later.
+    $('keepLink').hidden = err.code === 'rejected' || !submittedURL.startsWith('https://') || $('sourceURL').value.trim() !== submittedURL;
+  }
   finally { button.disabled = false; button.innerHTML = 'Preview <span aria-hidden="true">↗</span>'; }
+});
+// A link that could not be looked up is kept as it is. It is previewed and sent when the Mac can take it.
+$('keepLink').addEventListener('click', () => {
+  const url = $('sourceURL').value.trim();
+  if ($('keepLink').hidden || !url.startsWith('https://')) return;
+  keep({ url, key: crypto.randomUUID(), title: url.slice(8).split(/[?#]/)[0].slice(0, 80), artist: 'Not previewed yet', cover: '', at: new Date().toISOString() });
+  $('keepLink').hidden = true; $('sourceURL').value = '';
+  message('formMessage', saved ? 'Saved on this device. It is previewed and sent when your Mac can take it.' : 'This browser could not save the link. Keep this page open: it is previewed and sent when your Mac can take it.', saved);
+  renderJobs();
 });
 $('downloadButton').addEventListener('click', async () => {
   if (!state.preview) return;
   const button = $('downloadButton'); button.disabled = true; button.textContent = 'Adding to queue…';
   const { source, title, artist, cover } = state.preview;
   const item = { url: source.url, key: state.key, title, artist, cover, at: new Date().toISOString() };
-  // Written down before it is sent: if the Mac does not answer, this device still has the request.
-  pending.push(item); savePending(); renderJobs();
+  // Written down before it is sent: if the Mac does not take it now, this device still has the request.
+  keep(item); renderJobs();
   const failed = await deliver(item);
   if (!failed) { button.textContent = 'Added to queue'; message('formMessage', 'Download queued on your Mac. Follow progress in Activity.', true); selectTab('activity'); }
   else if (failed.away) { button.textContent = 'Waiting for your Mac'; message('formMessage', saved ? 'Your Mac did not answer. This download is saved on this device and is sent when your Mac answers.' : 'Your Mac did not answer. This browser could not save the download: keep this page open, and it is sent when your Mac answers.'); }
-  // The person is here and reads the Mac's reason: nothing is kept for later.
-  else { unpend(each => each === item); renderJobs(); message('formMessage', failed.message); button.disabled = false; button.textContent = 'Save to iCloud'; }
+  // The Mac never takes this request as it is. The person is here and reads why: nothing is kept.
+  else if (failed.code === 'rejected') { unpend(each => each.key === item.key); renderJobs(); message('formMessage', failed.message); button.disabled = false; button.textContent = 'Save to iCloud'; }
+  // The Mac could not take it now. It stays on this device and goes to the Mac again later.
+  else { refuse(item, failed); button.textContent = 'Saved for later'; message('formMessage', `Your Mac did not take this download: ${failed.message} ` + (saved ? 'It is saved on this device and tried again later.' : 'This browser could not save it: keep this page open, and it is tried again later.')); }
 });
 
 const fileArt = file => '/api/art/' + encodeURIComponent(file.id);
@@ -169,23 +188,40 @@ $('loadMore').addEventListener('click', () => { state.limit += 50; loadLibrary()
 $('refreshLibrary').addEventListener('click', loadLibrary);
 
 // Downloads the Mac has not taken yet. They are kept on this device and sent again, with the same key, until the Mac has them.
-let pending = readPending();
+// The browser keeps one list for every open page of this site. A page changes the list as the browser holds it at that moment, never its own older copy: so no page loses what another page kept.
 let saved = true; // false when this browser could not keep the list
+const gone = new Set(); // keys this page took off the list
 const sending = new Set(); // keys on their way to the Mac
 const waits = new Map(); // key → the wait of a download the Mac refused
-function readPending() {
-  // Only what this page wrote itself counts: a list of entries with a link and a request key. Anything else is nothing.
+// stored reads the browser's list. Only what a page wrote counts: a list of entries with a link and a request key. Anything else, or a browser that gives nothing, is an empty list.
+function stored() {
   try { return JSON.parse(localStorage.getItem('gofi.pending') || '[]').filter(item => typeof item?.url === 'string' && item.url.startsWith('https://') && typeof item.key === 'string' && /^[A-Za-z0-9-]{16,80}$/.test(item.key)); }
   catch { return []; }
 }
-// A browser that keeps nothing leaves the list in this page only. The page then says so.
-function savePending() { try { localStorage.setItem('gofi.pending', JSON.stringify(pending)); saved = true; } catch { saved = false; } }
-// unpend takes the downloads for which `done` holds off this device's list.
-function unpend(done) {
-  const rest = pending.filter(item => !done(item));
-  if (rest.length === pending.length) return;
-  pending = rest; savePending();
+let pending = stored();
+// current is the list as it is now: the browser's, with what this page could not write, and without what this page took off.
+function current() {
+  const held = stored();
+  const list = saved ? held : held.concat(pending.filter(mine => !held.some(each => each.key === mine.key)));
+  return list.filter(item => !gone.has(item.key));
 }
+// change makes one change to the list and keeps the result. A browser that keeps nothing leaves the list in this page only. The page then says so.
+function change(make) {
+  pending = make(current());
+  try { localStorage.setItem('gofi.pending', JSON.stringify(pending)); saved = true; } catch { saved = false; }
+}
+// keep puts a download on the list.
+function keep(item) { gone.delete(item.key); change(list => [...list, item]); }
+// unpend reads the list again and takes the downloads for which `done` holds off it.
+function unpend(done) {
+  pending = current();
+  const out = pending.filter(done);
+  if (!out.length) return; // Nothing changes: nothing is written.
+  for (const item of out) gone.add(item.key);
+  change(rest => rest);
+}
+// Another open page changed the list: this page shows it at once.
+window.addEventListener('storage', () => { pending = current(); renderJobs(); });
 // send asks the Mac to queue one download. It returns nothing when the Mac has it, else the error.
 async function send(item) {
   const request = { url: item.url, key: item.key };
@@ -205,15 +241,19 @@ async function deliver(item) {
   const failed = await send(item);
   sending.delete(item.key);
   if (failed) return failed;
-  unpend(each => each === item); renderJobs();
+  unpend(each => each.key === item.key); renderJobs();
 }
-// refuse keeps a download that the Mac answered with a refusal. It is sent again after a wait: a minute, five minutes, then every half hour.
-function refuse(item, reason) {
-  const wait = waits.get(item.key) || { tries: 0 };
-  waits.set(item.key, wait);
-  wait.waiting = true;
-  setTimeout(() => { wait.waiting = false; }, [60000, 300000][wait.tries++] || 1800000);
-  item.error = reason; savePending(); renderJobs();
+// refuse keeps a download that the Mac answered with a refusal. One that can pass is sent again after a wait: a minute, five minutes, then every half hour. One that the Mac never takes stays listed with the reason until the person removes it.
+function refuse(item, failed) {
+  const final = failed.code === 'rejected';
+  if (!final) {
+    const wait = waits.get(item.key) || { tries: 0 };
+    waits.set(item.key, wait);
+    wait.waiting = true;
+    setTimeout(() => { wait.waiting = false; }, [60000, 300000][wait.tries++] || 1800000);
+  }
+  change(list => list.map(each => (each.key !== item.key ? each : final ? { ...each, error: failed.message, final } : { ...each, error: failed.message })));
+  renderJobs();
 }
 // flush sends what waits on this device, oldest first. It runs when the Mac has just answered, one run at a time.
 async function flush() {
@@ -222,11 +262,11 @@ async function flush() {
   try {
     let sent = false;
     for (const item of [...pending]) {
-      if (!pending.includes(item) || sending.has(item.key) || waits.get(item.key)?.waiting) continue;
+      if (!pending.some(each => each.key === item.key) || item.final || sending.has(item.key) || waits.get(item.key)?.waiting) continue;
       const failed = await deliver(item);
       if (!failed) sent = true;
       else if (failed.away) break; // The Mac went away: the rest waits for it too.
-      else refuse(item, failed.message);
+      else refuse(item, failed);
     }
     // The list is read again while this run still has its turn, so that reading it sends nothing twice.
     if (sent) await loadJobs();
@@ -238,7 +278,7 @@ const jobNames = { queued: 'Queued', running: 'Working', needs_auth: 'Sign-in ne
 const unfinished = job => ['queued', 'running', 'needs_auth', 'retry_wait'].includes(job.status);
 const when = time => new Date(time).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 function pendingCard(item) {
-  const note = item.error ? `Your Mac did not take this download: ${item.error} It is tried again later.` : saved ? 'Saved on this device. It is sent when your Mac answers.' : 'This browser could not save this download. Keep this page open: it is sent when your Mac answers.';
+  const note = item.final ? `Your Mac cannot take this download: ${item.error}` : item.error ? `Your Mac did not take this download: ${item.error} It is tried again later.` : saved ? 'Saved on this device. It is sent when your Mac answers.' : 'This browser could not save this download. Keep this page open: it is sent when your Mac answers.';
   return `<article class="job"><div class="job-top"><img class="cover" src="${e(item.cover || '/icon.svg')}" referrerpolicy="no-referrer" alt=""><div class="job-heading"><h2>${e(item.title)}</h2><p class="job-date">${e(item.artist)} · ${e(when(item.at))}</p></div><span class="job-status ${item.error ? 'warning' : ''}">Pending</span></div><p class="job-message">${e(note)}</p><div class="job-footer"><small>Not on your Mac yet</small><button class="secondary" data-job-action="forget" data-id="${e(item.key)}">Remove</button></div></article>`;
 }
 // The saved files of a job are read when the person opens their list, and kept while the job stays as it is.
@@ -295,10 +335,10 @@ async function loadJobs() {
     // An answer without a list: the Mac's list is still the one the page holds.
     const jobs = await api('/jobs', undefined, 15000, listTag) ?? state.jobs;
     if (!Array.isArray(jobs)) return;
-    const before = JSON.stringify(state.jobs); state.jobs = jobs; state.listed = true;
-    // What the Mac lists, it has: there is nothing more to send for it.
+    const before = JSON.stringify([state.jobs, pending]); state.jobs = jobs; state.listed = true;
+    // What the Mac lists, it has: there is nothing more to send for it. Another page may have kept a download, or sent one: the list is read again here.
     unpend(item => jobs.some(job => job.key === item.key));
-    if (first || before !== JSON.stringify(jobs)) {
+    if (first || before !== JSON.stringify([jobs, pending])) {
       renderJobs();
       // An open list of files follows its job.
       for (const id of opened) showFiles(id);

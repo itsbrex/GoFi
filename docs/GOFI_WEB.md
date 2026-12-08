@@ -128,6 +128,12 @@ How the waiting works:
 - When the provider itself names a time (`Retry-After`), the job waits until
   then, however long. Nothing ends that wait early: no check, no new sign-in
   and no restart. It is not counted against the 24 hours.
+- While such a wait runs, a preview does not ask that provider either. The
+  Mac answers `429` with `"code":"provider_wait"` and `retry_at`, and the page
+  says until when. A preview the Mac still holds is answered as usual. A
+  missing sign-in refuses no preview.
+- A job whose gate has opened is `queued` again, also while the job in front
+  of it makes the try.
 - `needs_auth` starts after one recovery of a saved session did not help. The
   Mac looks again every 15 minutes at most, or when you check connections or
   save a session. Waiting for you is not counted against the 24 hours.
@@ -201,10 +207,20 @@ on the device.
   one job for it, however often it is sent.
 - The Mac keeps a preview for 30 minutes. After that the page looks the link
   up again by itself. You enter nothing again.
-- When the Mac refuses a re-send (a full queue, for example), the card shows
-  the reason and the page tries again after 1 minute, 5 minutes, then every
-  30 minutes. **Remove** drops it.
-- A refusal right after you press Save is shown at once and nothing is kept.
+- When the Mac refuses a download for now (a full queue, for example), the
+  card shows the reason and the page tries again after 1 minute, 5 minutes,
+  then every 30 minutes. This holds right after you press Save as well.
+  **Remove** drops it.
+- A request the Mac can never take is answered with `422` and
+  `"code":"rejected"` (a link it does not support, a collection with more
+  than 2,000 tracks or with items it cannot download). Right after
+  you press Save the reason is shown and nothing is kept. For a download that
+  was kept, the card shows the reason and the page does not send it again.
+- When a link cannot be looked up now (the Mac does not answer, or the
+  provider is in a wait), **Save for later** keeps the link itself. The page
+  previews it and sends it when the Mac can take it.
+- The browser keeps one list for every open page of the site. A page shows
+  what another page keeps, and does not send what another page has sent.
 - A browser that cannot store data keeps the download only while the page
   stays open. The page says so.
 

@@ -514,7 +514,10 @@ test('FI-18: bad, foreign and unfinished inbox files start nothing and never sto
   assert.deepEqual(left, [`.${syncing}.json.icloud`, `${foreign}.json`, `${fresh}.json`].sort(), 'other-host and unfinished files are untouched');
   const rejected = Object.fromEntries(await Promise.all((await readdir(join(w.relay, 'rejected'))).filter(name => name.endsWith('.reason.json'))
     .map(async name => [name.replace('.reason.json', ''), (await json(join(w.relay, 'rejected', name))).reason])));
-  assert.deepEqual(rejected, { [`${broken}.json`]: 'broken_json', [`${renamed}.json`]: 'name_does_not_match_request_id', [`${link}.json`]: 'unsupported_link', [`${big}.json`]: 'too_large', 'notes.txt': 'bad_name' });
+  // A file with a name of its own choosing is filed under a name this Mac made.
+  const renamedByMac = Object.keys(rejected).filter(name => /^[a-f0-9-]{36}\.rejected$/.test(name));
+  assert.equal(renamedByMac.length, 1);
+  assert.deepEqual(rejected, { [`${broken}.json`]: 'broken_json', [`${renamed}.json`]: 'name_does_not_match_request_id', [`${link}.json`]: 'unsupported_link', [`${big}.json`]: 'too_large', [renamedByMac[0]]: 'bad_name' });
   for (const id of [foreign, broken, renamed, link, big, fresh]) await missing(join(w.relay, 'receipts', `${id}.json`));
   // The unfinished file completes later and is then accepted.
   await drop(w, fresh, { schema: 1, request_id: fresh, url: track(3), expected_host_id: host });
@@ -653,4 +656,321 @@ test('relay: a request ID that already belongs to another link is rejected and t
   assert.equal((await json(join(w.relay, 'receipts', `${good}.json`))).status, 'verified');
   assert.deepEqual(w.calls.map(call => call.url), [track(1), track(3)], 'the reused ID started nothing');
   assert.equal((await json(join(w.state, 'jobs', used, 'request.json'))).url, track(1), 'the first request is unchanged');
+});
+
+// ---- Final review: the relay folder is not trusted -------------------------
+// Whoever can write to the synced folder can put anything there: a link in
+// place of a folder, a file with any name, a folder in place of a file.
+
+test('relay: a folder of the relay that is a link is not used: nothing is moved or written outside, and pump says so', async () => {
+  for (const folder of ['inbox', 'rejected', 'receipts', 'results']) {
+    const w = await world(() => ok, { relay: true });
+    await w.pump(); // Pairs the relay folder.
+    const elsewhere = join(w.dir, 'elsewhere');
+    await mkdir(elsewhere);
+    await writeFile(join(elsewhere, 'mine.txt'), 'not for the relay');
+    const id = randomUUID();
+    const body = { schema: 1, request_id: id, url: track(1), expected_host_id: await hostId(w.c) };
+    if (folder !== 'inbox') { await drop(w, 'evil', 'x', 'evil.txt'); await drop(w, id, body); }
+    await rm(join(w.relay, folder), { recursive: true, force: true });
+    await symlink(elsewhere, join(w.relay, folder));
+    const report = await w.pump();
+    assert.match(report.relay_problem || '', new RegExp(folder), folder);
+    assert.deepEqual(await readdir(elsewhere), ['mine.txt'], `${folder}: nothing was moved or written outside the relay`);
+    assert.equal(await readFile(join(elsewhere, 'mine.txt'), 'utf8'), 'not for the relay');
+    assert.equal(w.calls.length, 0, `${folder}: the relay is not used while one of its folders is a link`);
+    // A download asked for directly still runs.
+    assert.equal((await w.start(track(9))).status, 'verified', folder);
+    // Once the folder is a real one again, the waiting request is taken.
+    await rm(join(w.relay, folder));
+    await mkdir(join(w.relay, folder));
+    if (folder === 'inbox') await drop(w, id, body);
+    const after = await w.pump();
+    assert.equal(after.relay_problem, undefined, folder);
+    assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'verified', folder);
+  }
+});
+
+test('relay: a rejected file never keeps a name its sender chose, and its bytes are kept', async () => {
+  const w = await world(() => ok, { relay: true });
+  await drop(w, 'x', 'what the sender wrote', 'LaunchAgent.plist');
+  await w.pump();
+  const names = await readdir(join(w.relay, 'rejected'));
+  assert(!names.some(name => name.includes('LaunchAgent')), `a sender's file name was kept: ${names}`);
+  const kept = names.find(name => !name.endsWith('.reason.json'));
+  assert.match(kept, /^[a-f0-9-]{36}\.rejected$/);
+  assert.equal(await readFile(join(w.relay, 'rejected', kept), 'utf8'), 'what the sender wrote');
+  const why = await json(join(w.relay, 'rejected', `${kept}.reason.json`));
+  assert.deepEqual([why.reason, why.name], ['bad_name', 'LaunchAgent.plist']);
+  await missing(join(w.relay, 'inbox', 'LaunchAgent.plist'));
+});
+
+test('relay: a folder or a link in the inbox is never moved, read or followed', async () => {
+  const w = await world(() => ok, { relay: true });
+  const host = await hostId(w.c);
+  const [asFolder, asLink, good] = ids(3);
+  await mkdir(join(w.relay, 'inbox', 'a folder'), { recursive: true });
+  await writeFile(join(w.relay, 'inbox', 'a folder', 'inside.txt'), 'stays');
+  await mkdir(join(w.relay, 'inbox', `${asFolder}.json`));
+  // A link to a request that is valid in every way, kept outside the relay.
+  const target = join(w.dir, 'private.json');
+  await writeFile(target, JSON.stringify({ schema: 1, request_id: asLink, url: track(1), expected_host_id: host }));
+  await symlink(target, join(w.relay, 'inbox', `${asLink}.json`));
+  await symlink(target, join(w.relay, 'inbox', 'a link'));
+  await drop(w, good, { schema: 1, request_id: good, url: track(2), expected_host_id: host });
+  await w.pump();
+  assert.deepEqual((await readdir(join(w.relay, 'inbox'))).sort(), ['a folder', 'a link', `${asFolder}.json`, `${asLink}.json`].sort());
+  assert.equal(await readFile(join(w.relay, 'inbox', 'a folder', 'inside.txt'), 'utf8'), 'stays');
+  assert.deepEqual(w.calls.map(call => call.id), [good], 'the link was not followed');
+  await missing(join(w.relay, 'rejected'));
+  assert.equal(await readFile(target, 'utf8').then(text => JSON.parse(text).request_id), asLink);
+});
+
+test('relay: the reason for a rejection is never written through a link', async () => {
+  const w = await world(() => ok, { relay: true });
+  const id = randomUUID();
+  const victim = join(w.dir, 'victim.txt');
+  await writeFile(victim, 'keep me');
+  await mkdir(join(w.relay, 'rejected'), { recursive: true });
+  await symlink(victim, join(w.relay, 'rejected', `${id}.json.reason.json`));
+  await drop(w, id, { schema: 1, request_id: id, url: 'https://evil.test/track/1', expected_host_id: await hostId(w.c) });
+  await w.pump();
+  assert.equal(await readFile(victim, 'utf8'), 'keep me');
+  assert.equal((await json(join(w.relay, 'rejected', `${id}.json.reason.json`))).reason, 'unsupported_link');
+});
+
+test('relay: a request that can never be taken is answered, so the phone does not wait for good', async () => {
+  const w = await world(() => ok, { relay: true });
+  const host = await hostId(w.c);
+  const short = randomUUID();
+  const shared = { schema: 1, request_id: short, url: 'https://link.deezer.com/s/abc', expected_host_id: host };
+  await drop(w, short, shared);
+  const loud = `A${randomUUID().slice(1)}`.toUpperCase(); // What Apple's own UUID tools print.
+  await drop(w, loud, { schema: 1, request_id: loud, url: track(1), expected_host_id: host });
+  await w.pump();
+  assert.deepEqual(await json(join(w.relay, 'results', `${short}.json`)), { schema: 1, request_id: short, host_id: host, status: 'rejected', reason: 'unsupported_link' });
+  assert.deepEqual(await json(join(w.relay, 'results', `${loud}.json`)), { schema: 1, request_id: loud, host_id: host, status: 'rejected', reason: 'request_id_not_lowercase' });
+  assert.equal(w.calls.length, 0);
+  await missing(join(w.relay, 'receipts'));
+  // The phone sends the same file again until it has read the answer: nothing piles up, nothing is written again.
+  await drop(w, short, shared);
+  await w.pump();
+  const before = await tree(join(w.relay, 'results'));
+  await drop(w, short, shared);
+  await w.pump();
+  assert.deepEqual(await tree(join(w.relay, 'results')), before);
+  assert.deepEqual((await readdir(join(w.relay, 'rejected'))).filter(name => name.startsWith(short)).sort(), [`${short}.json`, `${short}.json.reason.json`]);
+});
+
+test('relay: the answer for a rejected file never replaces what a job reported under that name', async () => {
+  const w = await world(() => ok, { relay: true });
+  const host = await hostId(w.c);
+  const id = `a${randomUUID().slice(1)}`;
+  await drop(w, id, { schema: 1, request_id: id, url: track(1), expected_host_id: host });
+  await w.pump();
+  const reported = [await json(join(w.relay, 'receipts', `${id}.json`)), await json(join(w.relay, 'results', `${id}.json`))];
+  assert.equal(reported[1].status, 'verified');
+  // The same name again: once with another request_id inside, once with a link that is not allowed.
+  await drop(w, id, { schema: 1, request_id: randomUUID(), url: track(1), expected_host_id: host });
+  await w.pump();
+  await drop(w, id, { schema: 1, request_id: id, url: 'https://evil.test/track/1', expected_host_id: host });
+  await w.pump();
+  assert.deepEqual([await json(join(w.relay, 'receipts', `${id}.json`)), await json(join(w.relay, 'results', `${id}.json`))], reported);
+  assert.equal(w.calls.length, 1);
+  await missing(join(w.relay, 'inbox', `${id}.json`));
+  // The same ID in capital letters is the same file name on a Mac's disk: it gets no answer either.
+  const loud = id.toUpperCase();
+  await drop(w, loud, { schema: 1, request_id: loud, url: track(1), expected_host_id: host });
+  await w.pump();
+  assert.deepEqual(await readdir(join(w.relay, 'results')), [`${id}.json`]);
+  assert.deepEqual(await json(join(w.relay, 'results', `${id}.json`)), reported[1]);
+  assert.equal(w.calls.length, 1);
+});
+
+test('a fault of the relay folder never stops the queue, and pump says what is wrong', async () => {
+  const w = await world(() => ok, { relay: true });
+  await mkdir(join(w.relay, 'host.json'), { recursive: true }); // The pairing file cannot be written.
+  const job = await w.start(track(1));
+  assert.equal(job.status, 'verified', 'a download asked for directly still runs');
+  const report = await w.pump();
+  assert.match(report.relay_problem || '', /relay/i);
+  assert.equal((await w.status(job.job_id)).status, 'verified');
+});
+
+test('a relay folder that is not there and cannot be made never stops the queue', async () => {
+  const profile = join(home, '.config/gofi-companion/profile.json');
+  for (const place of [['relay'], ['not there', 'relay']]) {
+    const w = await world(() => ok);
+    await writeFile(profile, JSON.stringify({ ...JSON.parse(await readFile(profile, 'utf8')), relay: { enabled: true, dir: join(w.dir, ...place) } }));
+    await mkdir(w.state, { recursive: true });
+    await chmod(w.dir, 0o500); // Nothing new can be made beside the job store.
+    try {
+      const job = await w.start(track(1));
+      assert.equal(job.status, 'verified', `${place}: a download asked for directly still runs`);
+      assert.match((await w.pump()).relay_problem || '', /relay/i, String(place));
+    } finally { await chmod(w.dir, 0o700); }
+  }
+});
+
+test('relay: one inbox file that cannot be handled does not stop the others', async () => {
+  const w = await world(() => ok, { relay: true });
+  const host = await hostId(w.c);
+  const [stuck, good] = ids(2).sort(); // The stuck one is read first.
+  // Its rejection cannot be filed: a folder already has that name.
+  await mkdir(join(w.relay, 'rejected', `${stuck}.json`, 'x'), { recursive: true });
+  await drop(w, stuck, { schema: 1, request_id: stuck, url: 'https://evil.test/track/1', expected_host_id: host });
+  await drop(w, good, { schema: 1, request_id: good, url: track(2), expected_host_id: host });
+  const report = await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${good}.json`))).status, 'verified');
+  assert.match(report.relay_problem || '', /relay/i);
+});
+
+test('relay: a flooded inbox is read in bounded passes, and pump says how many entries wait', async () => {
+  const w = await world(() => ok, { relay: true });
+  await w.pump();
+  const flood = ids(230);
+  for (const id of flood) await drop(w, id, { schema: 1, request_id: id, url: track(1), expected_host_id: 'f'.repeat(32) });
+  let reads = 0;
+  w.deps.fault = async at => { if (at === 'relay_read') reads++; };
+  const report = await w.pump();
+  assert.equal(reads, 200, 'at most 200 inbox files are read in one pass');
+  assert.equal(report.relay_unread, 30);
+  assert.equal((await readdir(join(w.relay, 'inbox'))).length, 230, 'files for another Mac are left alone');
+});
+
+test('relay: a waiting job is not reported through a link put in place of a relay folder', async () => {
+  let up = false;
+  const w = await world(() => (up ? ok : down), { relay: true });
+  const id = randomUUID();
+  await drop(w, id, { schema: 1, request_id: id, url: track(1), expected_host_id: await hostId(w.c) });
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'retry_wait');
+  const elsewhere = join(w.dir, 'elsewhere');
+  await mkdir(elsewhere);
+  await rm(join(w.relay, 'receipts'), { recursive: true });
+  await symlink(elsewhere, join(w.relay, 'receipts'));
+  up = true;
+  w.t += 31 * MIN;
+  const report = await w.pump();
+  assert.equal((await w.status(id)).status, 'verified', 'the job itself goes on');
+  assert.match(report.relay_problem || '', /receipts/);
+  assert.deepEqual(await readdir(elsewhere), [], 'nothing was written outside the relay');
+  await missing(join(w.relay, 'results', `${id}.json`));
+  // With a plain folder again, the phone is told.
+  await rm(join(w.relay, 'receipts'));
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'verified');
+  assert.equal((await json(join(w.relay, 'results', `${id}.json`))).status, 'verified');
+});
+
+test('relay: a receipt that cannot be written stops neither the queue nor the other receipts', async () => {
+  let up = false;
+  const w = await world(() => (up ? ok : down), { relay: true });
+  const host = await hostId(w.c);
+  const [a, b] = ids(2);
+  for (const [i, id] of [a, b].entries()) await drop(w, id, { schema: 1, request_id: id, url: track(i + 1), expected_host_id: host });
+  await w.pump();
+  assert.deepEqual(await w.statuses([a, b]), ['retry_wait', 'retry_wait']);
+  // Something took the place of one receipt: a folder, which cannot be replaced by a file.
+  await rm(join(w.relay, 'receipts', `${a}.json`));
+  await mkdir(join(w.relay, 'receipts', `${a}.json`, 'x'), { recursive: true });
+  up = true;
+  w.t += 31 * MIN;
+  const report = await w.pump();
+  assert.deepEqual(await w.statuses([a, b]), ['verified', 'verified']);
+  assert.match(report.relay_problem || '', /relay/i);
+  assert.equal((await json(join(w.relay, 'receipts', `${b}.json`))).status, 'verified');
+  assert.equal((await json(join(w.relay, 'results', `${b}.json`))).status, 'verified');
+  // Once it is out of the way, the receipt that was held back follows.
+  await rm(join(w.relay, 'receipts', `${a}.json`), { recursive: true });
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${a}.json`))).status, 'verified');
+  assert.equal((await json(join(w.relay, 'results', `${a}.json`))).status, 'verified');
+});
+
+test('a fault of the job store is not passed off as a problem of the relay', async () => {
+  const w = await world(() => ok, { relay: true });
+  await w.pump();
+  const id = randomUUID();
+  await drop(w, id, { schema: 1, request_id: id, url: track(1), expected_host_id: await hostId(w.c) });
+  // The place where the job store notes its open relay jobs is broken.
+  await writeFile(join(w.state, 'relay-open'), 'not a folder');
+  await assert.rejects(w.pump(), error => ['EEXIST', 'ENOTDIR'].includes(error.code));
+  await rm(join(w.state, 'relay-open'));
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'verified');
+  assert.equal(w.calls.length, 1, 'the request was neither lost nor run twice');
+});
+
+// ---- Final review: a person's retry -----------------------------------------
+
+test('a user retry never lets a try through a deadline the provider named', async () => {
+  let up = false;
+  const until = T0 + HOUR;
+  const limited = { status: 'needs_review', outcome: { state: 'retry', reason: 'rate_limited', code: 13, provider: 'deezer', retry_after_at: new Date(until).toISOString() } };
+  const w = await world(() => (up ? ok : limited));
+  const [a, b, c] = ids(3);
+  for (const [i, id] of [a, b, c].entries()) await w.start(track(i + 1), { request_id: id });
+  assert.deepEqual(await w.statuses([a, b, c]), ['retry_wait', 'retry_wait', 'retry_wait']);
+  assert.equal(w.calls.length, 1);
+  up = true; // Even if it would work now: the provider said when.
+  w.t += 2 * MIN;
+  const answer = await w.retry(b);
+  assert.equal(w.calls.length, 1, 'no provider request before the deadline');
+  assert.equal(answer.held_until, new Date(until).toISOString());
+  assert.match(answer.next, /pause until/);
+  const held = await w.status(b);
+  assert.deepEqual([held.status, held.retry.next_at], ['retry_wait', new Date(until).toISOString()]);
+  w.t = until - 1000;
+  await w.pump();
+  assert.equal(w.calls.length, 1, 'still none just before it');
+  w.t = until + 1000;
+  await w.pump();
+  assert.deepEqual(await w.statuses([a, b, c]), ['verified', 'verified', 'verified']);
+});
+
+test('a user retry opens a plain retry wait at once', async () => {
+  let up = false;
+  const w = await world(() => (up ? ok : down));
+  const a = (await w.start(track(1))).job_id;
+  assert.equal((await w.status(a)).status, 'retry_wait');
+  const calls = w.calls.length;
+  up = true;
+  w.t += 2 * MIN; // Long before the next try, which is 30 minutes away.
+  const answer = await w.retry(a);
+  assert.equal(w.calls.length, calls + 1);
+  assert.equal(answer.status, 'verified');
+  assert.equal(answer.held_until, undefined);
+});
+
+test('relay: a job retried after it ended reports its new end to the phone', async () => {
+  let answer = { status: 'needs_review', outcome: { state: 'needs_review', reason: 'partial' } };
+  const w = await world(() => answer, { relay: true });
+  const id = randomUUID();
+  await drop(w, id, { schema: 1, request_id: id, url: track(1), expected_host_id: await hostId(w.c) });
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'results', `${id}.json`))).status, 'needs_review');
+  // The retry does not work yet. The phone must not keep showing the old end.
+  answer = down;
+  w.t += 2 * MIN;
+  await w.retry(id);
+  assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'retry_wait');
+  await missing(join(w.relay, 'results', `${id}.json`));
+  answer = ok;
+  w.t += 31 * MIN;
+  await w.pump();
+  assert.equal((await json(join(w.relay, 'receipts', `${id}.json`))).status, 'verified');
+  const result = await json(join(w.relay, 'results', `${id}.json`));
+  assert.deepEqual([result.status, result.files.length], ['verified', 1]);
+});
+
+test('relay: a job asked for directly leaves no file in the relay, also after a retry', async () => {
+  let answer = { status: 'needs_review', outcome: { state: 'needs_review', reason: 'partial' } };
+  const w = await world(() => answer, { relay: true });
+  const job = await w.start(track(1));
+  answer = ok;
+  w.t += 2 * MIN;
+  assert.equal((await w.retry(job.job_id)).status, 'verified');
+  await missing(join(w.relay, 'receipts'));
+  await missing(join(w.relay, 'results'));
 });

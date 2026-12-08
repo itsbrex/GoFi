@@ -3,6 +3,7 @@ package request
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -58,10 +59,8 @@ func send(call func(ctx context.Context) (*resty.Response, error)) (*resty.Respo
 		if resp.StatusCode() != http.StatusTooManyRequests {
 			return resp, nil
 		}
-		limited := &RateLimitError{}
-		if deadline, ok := ParseRetryAfter(resp.Header().Get("Retry-After"), now()); ok {
-			limited.RetryAfter = deadline
-		}
+		var limited *RateLimitError
+		errors.As(Refused(resp.StatusCode(), resp.Header()), &limited)
 		pause := limited.RetryAfter.Sub(now())
 		if attempt > 1 || limited.RetryAfter.IsZero() || pause > maxInlineWait {
 			logger.Debug("Provider rate limit: %v", limited)
@@ -79,7 +78,7 @@ func checkResponse(data []byte) (json.RawMessage, error) {
 	var apiResponse APIResponse
 	if err := json.Unmarshal(data, &apiResponse); err != nil {
 		logger.Debug("Failed to unmarshal API response: %v", err)
-		return nil, fmt.Errorf("failed to unmarshal API response: %v", err)
+		return nil, fmt.Errorf("%w: %v", ErrBadAnswer, err)
 	}
 
 	switch errVal := apiResponse.Error.(type) {
@@ -107,6 +106,20 @@ func checkResponse(data []byte) (json.RawMessage, error) {
 	return apiResponse.Results, nil
 }
 
+// gatewayResults reads what the gateway said. A demand to sign in counts
+// whatever the status is. After that an error status counts for more than
+// the rest of the answer, which may be a page and no data at all.
+func gatewayResults(resp *resty.Response) (json.RawMessage, error) {
+	results, err := checkResponse(resp.Body())
+	if errors.Is(err, ErrAuthRequired) {
+		return nil, err
+	}
+	if refused := Refused(resp.StatusCode(), resp.Header()); refused != nil {
+		return nil, refused
+	}
+	return results, err
+}
+
 func Request(body map[string]any, method string) ([]byte, error) {
 	cacheKey := method + ":" + fmt.Sprintf("%v", body)
 	if cachedData, ok := cache.Get(cacheKey); ok && len(cachedData) > 0 {
@@ -132,8 +145,7 @@ func Request(body map[string]any, method string) ([]byte, error) {
 		return nil, err
 	}
 
-	responseBody := resp.Body()
-	results, err := checkResponse(responseBody)
+	results, err := gatewayResults(resp)
 	if err != nil {
 		logger.Debug("Error in response: %v", err)
 		return nil, err
@@ -176,8 +188,7 @@ func RequestGet(method string, params map[string]any, key ...string) ([]byte, er
 		return nil, err
 	}
 
-	responseBody := resp.Body()
-	results, err := checkResponse(responseBody)
+	results, err := gatewayResults(resp)
 	if err != nil {
 		logger.Debug("Error in GET response: %v", err)
 		return nil, err
@@ -229,9 +240,9 @@ func RequestPublicApi(slug string) ([]byte, error) {
 			return nil, fmt.Errorf("API error: %s - %s (Code: %d)", errorResponse.Error.Type, errorResponse.Error.Message, errorResponse.Error.Code)
 		}
 	}
-	if resp.StatusCode() < http.StatusOK || resp.StatusCode() >= http.StatusMultipleChoices {
+	if refused := Refused(resp.StatusCode(), resp.Header()); refused != nil {
 		logger.Debug("Public API request failed: %s", resp.Status())
-		return nil, fmt.Errorf("public API request failed: %s", resp.Status())
+		return nil, fmt.Errorf("public API request failed: %w", refused)
 	}
 
 	cache.Add(slug, results)

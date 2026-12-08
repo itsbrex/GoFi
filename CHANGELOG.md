@@ -39,8 +39,15 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 ### Security
 
 - **The Deezer session cookie, session id and API key are now sent to Deezer hosts only.** The shared HTTP client used to attach them to every request, including requests to media CDNs and to other providers such as Tidal.
+- **No session id and no signed link in errors, logs, on the screen or in the result file.** A failed web request used to carry its full link in the error text. Links are now cut down wherever they are shown or recorded, and the HTTP library's own lines go to the debug log.
+- **A folder name from the provider never leads out of the output folder.** A playlist, album or artist named `..` or `../x` used to put the music outside the folder you chose. Such a name is now used as one plain folder name.
 
 ### Fixed
+
+- **A Deezer session that Deezer signed out is a sign-in problem** (exit code 10, one notice, no further track), not a list of failed tracks. So is a saved session that is too short to be one.
+- **Every Deezer call reads the status of its answer.** An error status is a provider error (exit code 14); "too many requests" is a pause with the provider's deadline (exit code 13) on the API, the session start, the link call, the size check, the audio transfer and the cover. A Spotify pause carries its deadline too. An answer that cannot be read is a provider error, never a crash.
+- **A failed step keeps its cause.** A full disk at the last write, or a rate limit while tagging, now stops the batch as what it is instead of failing one track after another.
+- **`gofi auth deezer` says when a `DEEZER_ARL` set in the shell hides the session it just saved**, and how to remove it.
 
 - **A refreshed Deezer session is saved to the file it was loaded from**, not always to `./.env` in the current folder, so running `gofi auth deezer` from another folder no longer leaves the real file stale. The file is replaced in one step and is readable by its owner only (it used to be created with mode 0644 and written in place).
 - **The macOS keychain lookup has a 10 second limit** and is made once per browser instead of once per cookie. When the keychain is waiting for a person at an unattended Mac, `gofi auth deezer` says so, stops searching other browsers and exits with code 10 instead of hanging.

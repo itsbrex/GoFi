@@ -12,6 +12,11 @@
 - Use a stored install ID as the host identity; an ID issued by 1.2 is still accepted.
 - Accept an output folder only inside the configured music folders.
 - Add `pump`, an optional relay folder for requests from the phone (off by default) and a printed launch agent template.
+- Do not trust the relay folder: its folders must be plain folders, only plain files are read, a rejected file gets a name the Mac makes, and a refused request is answered in `results/` with a reason. A relay fault is reported by `pump` (`relay_problem`) and never stops direct requests.
+- Report a retried relay job again; its result file exists only while the job is at an end.
+- `job_retry` never skips a provider's deadline; its answer names the time in `held_until`.
+- Print the launch agent with the relay off too: it is the only timer for waiting jobs. It adds the folder of `flac` to its `PATH`.
+- Report files that no decoder could check as `needs_review` with the reason `decoder_missing`, not as a failed check.
 - Write requests and receipts completely before any answer.
 
 ## 1.2.1

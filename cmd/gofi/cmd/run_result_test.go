@@ -214,7 +214,7 @@ func TestBatchCountsAFailedLookupAsAFailedTrack(t *testing.T) {
 	}}
 	r := newRun("https://www.deezer.com/album/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(3), t.TempDir(), 9, 2, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(3), t.TempDir(), "", 9, 2, fake.fetchTrack)
 	code := r.finish(nil, false)
 
 	assert.Equal(t, map[string]int{outcomeDownloaded: 2, outcomeFailed: 1}, outcomes(r))
@@ -233,7 +233,7 @@ func TestBatchStopsAfterTheFirstSignInError(t *testing.T) {
 	}}
 	r := newRun("https://www.deezer.com/playlist/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(20), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(20), t.TempDir(), "", 9, 1, fake.fetchTrack)
 	code := r.finish(nil, false)
 
 	assert.Equal(t, []string{"1", "2", "3"}, fake.fetched, "no track may start after the first sign-in error")
@@ -263,7 +263,7 @@ func TestBatchStopsOnASignal(t *testing.T) {
 		cancel() // what SIGTERM does to the root context
 	}()
 
-	r.downloadBatch(ctx, fake.jobs(20), t.TempDir(), 9, 2, fake.fetchTrack)
+	r.downloadBatch(ctx, fake.jobs(20), t.TempDir(), "", 9, 2, fake.fetchTrack)
 	code := r.finish(nil, ctx.Err() != nil)
 
 	assert.EqualValues(t, 2, started.Load(), "no new track may start after the signal")
@@ -282,7 +282,7 @@ func TestBatchStopsOnAProviderDeadline(t *testing.T) {
 	}}
 	r := newRun("https://www.deezer.com/playlist/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(10), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(10), t.TempDir(), "", 9, 1, fake.fetchTrack)
 	code := r.finish(nil, false)
 
 	assert.Equal(t, []string{"1", "2"}, fake.fetched, "no call may be made before the provider's deadline")
@@ -298,7 +298,7 @@ func TestBatchStopsWhenTheNetworkStaysDown(t *testing.T) {
 	}}
 	r := newRun("https://www.deezer.com/playlist/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(10), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(10), t.TempDir(), "", 9, 1, fake.fetchTrack)
 	code := r.finish(nil, false)
 
 	assert.Len(t, fake.fetched, networkFailureLimit, "an outage must not be tried once per remaining track")
@@ -315,7 +315,7 @@ func TestBatchKeepsGoingAfterASingleNetworkFailure(t *testing.T) {
 	}}
 	r := newRun("https://www.deezer.com/playlist/1", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(6), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(6), t.TempDir(), "", 9, 1, fake.fetchTrack)
 	code := r.finish(nil, false)
 
 	assert.Len(t, fake.fetched, 6)
@@ -335,7 +335,7 @@ func TestBatchRecordsNotFoundSeparatelyFromSearchFailures(t *testing.T) {
 	}}
 	r := newRun("https://open.spotify.com/playlist/x", 9)
 
-	r.downloadBatch(context.Background(), fake.jobs(3), t.TempDir(), 9, 1, fake.fetchTrack)
+	r.downloadBatch(context.Background(), fake.jobs(3), t.TempDir(), "", 9, 1, fake.fetchTrack)
 
 	assert.Equal(t, map[string]int{outcomeNotFound: 1, outcomeTransient: 1, outcomeDownloaded: 1}, outcomes(r),
 		"a search that could not reach Deezer must not be reported as not found")

@@ -85,7 +85,7 @@ func downloadTrack(ctx context.Context, options DownloadTrackOptions) (savedPath
 	// Create the destination directory (supports nested SavePath and disc layouts).
 	if err := os.MkdirAll(filepath.Dir(savedPath), 0755); err != nil {
 		logger.Debug("Failed to create directory: %v", err)
-		return "", 0, false, fmt.Errorf("failed to create directory: %v", err)
+		return "", 0, false, fmt.Errorf("failed to create directory: %w", err)
 	}
 
 	// A destination counts as "already there" only when it holds a complete
@@ -116,7 +116,7 @@ func downloadTrack(ctx context.Context, options DownloadTrackOptions) (savedPath
 	pending, err := safefile.Create(savedPath)
 	if err != nil {
 		logger.Debug("Failed to create file: %v", err)
-		return "", 0, false, fmt.Errorf("failed to create file: %v", err)
+		return "", 0, false, fmt.Errorf("failed to create file: %w", err)
 	}
 	defer pending.Discard()
 
@@ -130,7 +130,7 @@ func downloadTrack(ctx context.Context, options DownloadTrackOptions) (savedPath
 	trackBody, err := os.ReadFile(pending.Name())
 	if err != nil {
 		logger.Debug("Failed to read downloaded file for decryption: %v", err)
-		return "", 0, false, fmt.Errorf("failed to read downloaded file for decryption: %v", err)
+		return "", 0, false, fmt.Errorf("failed to read downloaded file for decryption: %w", err)
 	}
 
 	if trackData.IsEncrypted {
@@ -146,28 +146,34 @@ func downloadTrack(ctx context.Context, options DownloadTrackOptions) (savedPath
 	})
 	if err != nil {
 		logger.Debug("Failed to add metadata: %v", err)
-		return "", 0, false, fmt.Errorf("failed to add metadata: %v", err)
+		return "", 0, false, fmt.Errorf("failed to add metadata: %w", err)
 	}
 	logger.Debug("Metadata added successfully")
 
 	if err := pending.Replace(trackWithMetadata); err != nil {
 		logger.Debug("Failed to save track with metadata: %v", err)
-		return "", 0, false, fmt.Errorf("failed to save track with metadata: %v", err)
+		return "", 0, false, notSaved(err)
 	}
 	if metadata.ShouldSaveCoverFile(metadata.CoverMode(options.CoverMode)) {
 		if _, err := metadata.SaveAlbumCoverFile(filepath.Dir(savedPath), options.CoverName, track.ALB_PICTURE, options.CoverSize); err != nil {
 			logger.Debug("Failed to save album cover file: %v", err)
-			return "", 0, false, fmt.Errorf("failed to save album cover file: %v", err)
+			return "", 0, false, fmt.Errorf("failed to save album cover file: %w", err)
 		}
 	}
 	// The cover is saved first: a track is only reported when everything is in place.
 	if err := pending.Commit(); err != nil {
 		logger.Debug("Failed to save track with metadata: %v", err)
-		return "", 0, false, fmt.Errorf("failed to save track with metadata: %v", err)
+		return "", 0, false, notSaved(err)
 	}
 	logger.Debug("Track saved with metadata to: %s", savedPath)
 
 	return savedPath, quality, false, nil
+}
+
+// notSaved is the failure to write the finished track or to put it in place.
+// The cause stays in it: a full disk must still be seen as a full disk.
+func notSaved(err error) error {
+	return fmt.Errorf("failed to save track with metadata: %w", err)
 }
 
 // completeTrackExists reports whether path already holds a complete file. A

@@ -37,6 +37,13 @@ var downloadFixtureID atomic.Int64
 // Formats listed in unavailable get Deezer's empty-media get_url answer.
 func mockTrackDownload(t *testing.T, audioURL string, unavailable ...string) string {
 	t.Helper()
+	return mockProvider(t, audioURL, nil, unavailable...)
+}
+
+// mockProvider is mockTrackDownload with a say of its own: first is asked
+// about every provider call, and a call it does not answer gets the fixture.
+func mockProvider(t *testing.T, audioURL string, first func(*http.Request) (*http.Response, error), unavailable ...string) string {
+	t.Helper()
 	t.Setenv("DEEZER_ARL", "")
 	id := strconv.FormatInt(900000000+downloadFixtureID.Add(1), 10)
 	oldClient := request.Client
@@ -54,10 +61,15 @@ func mockTrackDownload(t *testing.T, audioURL string, unavailable ...string) str
 		if strings.HasPrefix(r.URL.String(), audioURL) {
 			return http.DefaultTransport.RoundTrip(r)
 		}
+		if first != nil {
+			if resp, err := first(r); resp != nil || err != nil {
+				return resp, err
+			}
+		}
 		var value any
 		switch {
 		case r.URL.Query().Get("method") == "song.getData":
-			value = map[string]any{"results": map[string]any{"SNG_ID": id, "SNG_TITLE": "Retry Track", "ALB_ID": id, "ART_NAME": "Fixture", "TRACK_TOKEN": "fixture"}}
+			value = map[string]any{"results": map[string]any{"SNG_ID": id, "SNG_TITLE": "Retry Track", "ALB_ID": id, "ALB_PICTURE": "fixturecover", "ART_NAME": "Fixture", "TRACK_TOKEN": "fixture"}}
 		case r.URL.Path == "/v1/get_url":
 			media := []any{map[string]any{"sources": []any{map[string]any{"url": audioURL}}}}
 			var body struct {

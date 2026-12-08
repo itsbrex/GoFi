@@ -84,9 +84,9 @@ accepted.
 | `running` | The worker is downloading. The receipt shows `worker_pid`, `worker_started_at` and `heartbeat_at`. | Wait. |
 | `verified` | New FLAC files were fully decoded and checked. | Done. |
 | `verified_existing` | Every file was already there and checks out. | Done. |
-| `needs_review` | Finished, but something needs a look: partial, lower quality or a failed check. | Read `reason`; reconcile before any retry. |
-| `retry_wait` | The network or the provider failed. The Mac tries again by itself. `retry` shows the attempt, the next time and the reason. | Wait, or use `job_retry` to try now. |
-| `needs_auth` | Sign-in for `needs_auth.provider` stopped working. Jobs for that provider are held with no provider request. | Sign in on the Mac (gofi-auth). Held jobs then run by themselves. |
+| `needs_review` | Finished, but something needs a look: partial, lower quality, a failed check, or files that no decoder could check (`decoder_missing`). | Read `reason`; reconcile before any retry. For `decoder_missing`, install `flac` on the Mac, then `job_retry`: the files that are there are checked, not downloaded again. |
+| `retry_wait` | The network or the provider failed. The job is kept and tried again when its wait is over. `retry` shows the attempt, the next time and the reason. | Wait, or use `job_retry` to try now. A provider's own deadline is not skipped. |
+| `needs_auth` | Sign-in for `needs_auth.provider` stopped working. Jobs for that provider are held with no provider request. | Sign in on the Mac (gofi-auth). Held jobs go on at the next maintenance step. |
 | `interrupted` | Stopped before the end; the request is kept. `reason` says why, for example `worker_died`, `retries_exhausted`, `disk_full` or `budget_exhausted`. | `job_retry` resumes it under the same ID. Finished files are skipped. |
 | `failed` | A permanent cause: not found, no such format, the account cannot stream it, or bad configuration. | Fix the cause. A retry alone will not help. |
 
@@ -100,15 +100,31 @@ Nothing restarts an `interrupted` job by itself. `job_retry({job_id})`, or CLI
 
 Only network, rate-limit and provider errors are retried: after 30 s, 2 min
 and 10 min, then at most once per 30 min for 24 h. A provider's own deadline is
-always waited out in full, however long. One request tests the provider for
-all waiting jobs. After 24 h without success a job becomes `interrupted`; it is
-kept, not failed.
+always waited out in full, however long. `job_retry` does not shorten it: the
+job is queued again behind the deadline, and the answer names the time in
+`held_until`. One request tests the provider for all waiting jobs. After 24 h
+without success a job becomes `interrupted`; it is kept, not failed.
 
 Every tool call also runs one maintenance step. `pump`, or CLI `pump`, runs
 only that step: it checks that the worker is alive, starts the next queued or
 due job and, when the relay is on, reads its inbox. With nothing to do it makes
 no provider request and writes no file. A worker that looks silent, for example
 after the Mac slept, is asked to report before anything is stopped.
+
+### When waiting jobs go on
+
+A waiting job (`queued`, `retry_wait` or `needs_auth`) goes on only when a
+maintenance step runs. Three things run one:
+
+- A worker runs one when it ends, so the next queued job starts by itself.
+  A worker also waits out a wait of up to 10 minutes itself. For a longer
+  wait it exits.
+- Every tool call runs one step.
+- The launch agent described below runs one at login, when the Mac wakes and
+  every 5 minutes. It is the only timer, and it works with the relay off too.
+
+Without that agent and without a tool call, a waiting job stays as it is. It
+is kept, not lost, and goes on at the next call.
 
 ## Relay folder (optional, off by default)
 
@@ -126,36 +142,63 @@ shared, no public link. Turn it on in the Mac's own profile,
 | `host.json` | Mac | `{schema: 1, host_id}`: this Mac's ID, for pairing. |
 | `inbox/<request_id>.json` | Phone | `{schema: 1, request_id, url, created_at, expected_host_id}`. |
 | `receipts/<request_id>.json` | Mac | The job's state. Written only after the job-store receipt is on disk. |
-| `results/<request_id>.json` | Mac | Written once, when the job has ended: the state and, per file, `name`, `sha256`, `bytes` and `codec`. |
-| `rejected/` | Mac | Bad inbox files, each with `<name>.reason.json`. |
+| `results/<request_id>.json` | Mac | Written when the job has ended: the state and, per file, `name`, `sha256`, `bytes` and `codec`. Removed when the job is tried again, and written again at its new end. For a request the Mac will never take: `{schema: 1, request_id, host_id, status: "rejected", reason}`. |
+| `rejected/` | Mac | Bad inbox files, each with a reason record, `<stored name>.reason.json`. A file keeps its name only when that is a lowercase `<uuid>.json`. Any other file is stored as `<new uuid>.rejected`, and the name it came with is in its reason record. |
 
 Rules the Mac applies:
 
 - A relay file can only ask for one download of a Spotify or Deezer music
   link. Any path, quality or command in it is ignored. Files go to this Mac's
-  default folders.
+  default folders. The link must be a full `open.spotify.com`,
+  `www.deezer.com` or `deezer.com` link. A short share link is refused
+  (`unsupported_link`): share the full link, or let the Shortcut expand a
+  short one before it saves the request.
 - Accepted: `<uuid>.json` of at most 4 KB whose `request_id` equals the file
-  name and whose `expected_host_id` is this Mac's ID. Files for another Mac are
-  left alone. A file that is still syncing is tried again on the next pass.
+  name and whose `expected_host_id` is this Mac's ID. The UUID must be in
+  lowercase letters. Files for another Mac are left alone. A file that is
+  still syncing is tried again on the next pass.
+- A request the Mac will never take is moved to `rejected/` and answered in
+  `results/` with `status: "rejected"` and a `reason`:
+  `request_id_not_lowercase`, `too_large`, `broken_json`,
+  `name_does_not_match_request_id`, `missing_host`, `unsupported_link` or
+  `request_id_already_used`. The answer never replaces the result of a job. A
+  file whose name is no UUID at all (`bad_name`) gets no answer: the phone
+  could not look for it.
 - The inbox file is removed once its receipt is mirrored. Sending the same
   file again is harmless: one ID is one job.
-- At most 20 inbox files per pass. A full queue leaves the file in the inbox
-  with no receipt.
+- At most 200 inbox entries are looked at per pass, and at most 20 of them
+  are accepted or rejected. A full queue leaves the file in the inbox with no
+  receipt.
+- Only plain files in the inbox are read. A link or a folder there is left
+  alone. `inbox`, `rejected`, `receipts` and `results` must be plain folders:
+  while one of them is a link or a file, the relay is not used.
+- A problem with the relay folder never stops the queue; direct requests go
+  on. The `pump` answer names the problem in `relay_problem`, and shows in
+  `relay_unread` how many inbox entries wait beyond the 200.
 - While GoFi is not usable on the Mac, inbox files are left alone and nothing
   is acknowledged.
 - Receipts and results carry no absolute path and no credential.
 
-To let the Mac read the inbox without a tool call, print a launch agent and
-review it:
+## Launch agent (optional)
+
+The launch agent is the only timer. It lets waiting jobs go on without a tool
+call and, with the relay on, reads the inbox. Print it and review it:
 
 ```bash
 node scripts/relay-launch-agent.mjs
 ```
 
 It only prints. Nothing is installed or loaded. The agent runs `pump` at
-login, when the Mac wakes, when the inbox changes and every 5 minutes. Saving
-and loading it is the owner's step. macOS may ask once to let Node read the
-relay folder. The printed text holds this Mac's own paths: keep it private.
+login, when the Mac wakes and every 5 minutes; with the relay on, also when
+the inbox changes. Saving and loading it is the owner's step: the script
+prints the commands. With the relay on, macOS may ask once to let Node read
+the relay folder. The printed text holds this Mac's own paths: keep it private.
+
+Print it again after you turn the relay on or off, move the plugin or install
+`flac`. A launch agent finds programs in the system folders only, so the
+script adds the folder of `flac`, the FLAC decoder, when it finds one. When it
+finds none it says so, and each job the agent then runs ends as `needs_review`
+with the reason `decoder_missing`.
 
 ## Phone outbox: Shortcut action list
 
@@ -166,19 +209,21 @@ decides when a Shortcut or a file sync may run.
 One Shortcut, run with a shared link or with nothing (to look at the list):
 
 1. If a link came in, look in the on-device folder `outbox/` for an item with
-   the same link. If there is none, make one UUID and save
-   `outbox/<request_id>.json` with `schema` (1), `request_id`, `url`,
+   the same link. If there is none, make one UUID in lowercase letters and
+   save `outbox/<request_id>.json` with `schema` (1), `request_id`, `url`,
    `created_at` and `expected_host_id` (from the phone's copy of `host.json`).
    This is the first action, before any network action. Show "Saved on this
    phone". The Shortcut never edits, moves or deletes an outbox file.
-2. For each outbox item with no receipt on the phone, save the same file under
-   the same name to the relay's `inbox/`. Repeats are harmless.
+2. For each outbox item with no receipt and no result on the phone, save the
+   same file under the same name to the relay's `inbox/`. Repeats are harmless.
 3. For each outbox item, read `receipts/<request_id>.json` and
    `results/<request_id>.json` from the relay when they exist, and keep a copy
    on the phone. An item counts as accepted only with a receipt that has the
-   same `request_id` and the paired `host_id`.
+   same `request_id` and the paired `host_id`. A result with
+   `status: "rejected"` means the Mac will never take this file: show its
+   `reason` and do not send the file again.
 4. Show the list from the files on the phone: waiting, accepted with the Mac's
-   state, or done with its result. This works offline.
+   state, refused with the reason, or done with its result. This works offline.
 
 Pairing, once: copy `host.json` from the relay folder to the phone.
 

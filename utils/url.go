@@ -7,8 +7,21 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/logger"
 )
+
+// StatusError reports that the size check got an HTTP status that is not a
+// success. The headers come with it: a server that asks for a pause names the
+// deadline there.
+type StatusError struct {
+	Status int
+	Header http.Header
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("received non-success status code: %d", e.Status)
+}
 
 // CheckURLFileSize performs a HEAD request to check the availability of a URL
 // and returns the content length if available.
@@ -35,13 +48,14 @@ func CheckURLFileSize(ctx context.Context, url string, timeout *time.Duration) (
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Debug("Error during HEAD request: %v", err)
-		return 0, err
+		// The link of an audio file is signed. It must not travel on in the error.
+		return 0, redact.Error(err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		logger.Debug("Non-success status code: %d", resp.StatusCode)
-		return 0, fmt.Errorf("received non-success status code: %d", resp.StatusCode)
+		return 0, &StatusError{Status: resp.StatusCode, Header: resp.Header}
 	}
 
 	contentLength := resp.ContentLength

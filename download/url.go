@@ -77,6 +77,7 @@ type deezerUserDataResponse struct {
 	Results struct {
 		Country string `json:"COUNTRY"`
 		User    struct {
+			ID      json.RawMessage `json:"USER_ID"`
 			Options struct {
 				LicenseToken  string     `json:"license_token"`
 				WebLossless   deezerBool `json:"web_lossless"`
@@ -133,6 +134,10 @@ func DzAuthenticate(ctx context.Context) (*UserData, error) {
 		logger.Debug("Failed to authenticate with Deezer: %v", err)
 		return nil, err
 	}
+	if refused := request.Refused(resp.StatusCode(), resp.Header()); refused != nil {
+		logger.Debug("Deezer refused the user data call: %v", refused)
+		return nil, refused
+	}
 
 	parsed, err := parseDeezerUserData(resp.Body())
 	if err != nil {
@@ -149,11 +154,21 @@ func DzAuthenticate(ctx context.Context) (*UserData, error) {
 func parseDeezerUserData(body []byte) (*UserData, error) {
 	var data deezerUserDataResponse
 	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: user data: %v", request.ErrBadAnswer, err)
+	}
+	// Deezer answers a session it no longer accepts like a visitor who never
+	// signed in: with user id 0. Such a visitor has a license token too, so
+	// without this check the failure would show up later as "your account
+	// can't stream this", for every track.
+	if id := data.Results.User.ID; id != nil {
+		switch strings.Trim(string(id), `"`) {
+		case "", "0", "null":
+			return nil, fmt.Errorf("%w: Deezer no longer accepts the saved session", request.ErrAuthRequired)
+		}
 	}
 	options := data.Results.User.Options
 	if options.LicenseToken == "" {
-		return nil, fmt.Errorf("invalid Deezer user data response: missing license token")
+		return nil, fmt.Errorf("%w: user data: missing license token", request.ErrBadAnswer)
 	}
 	return &UserData{
 		LicenseToken:      options.LicenseToken,
@@ -199,35 +214,88 @@ func GetTrackUrlFromServer(ctx context.Context, trackToken, format string) (stri
 		return "", err
 	}
 
-	var response map[string]any
-	if err := json.Unmarshal(resp.Body(), &response); err != nil {
-		logger.Debug("Failed to parse track URL response: %v", err)
+	// A pause counts before anything else. After that, what the answer says
+	// counts for more than its status: a refusal of this track stays a
+	// refusal. A link, or no readable answer, beside an error status is the
+	// failure that the status names.
+	refused := request.Refused(resp.StatusCode(), resp.Header())
+	var limited *request.RateLimitError
+	if errors.As(refused, &limited) {
+		return "", refused
+	}
+	trackURL, err := mediaLink(resp.Body(), format, user.Country)
+	if refused != nil && (err == nil || errors.Is(err, request.ErrBadAnswer)) {
+		err = refused
+	}
+	if err != nil {
+		logger.Debug("No track URL for format %s: %v", format, err)
 		return "", err
 	}
+	logger.Debug("Track URL fetched successfully: %s", trackURL)
+	return trackURL, nil
+}
 
-	data := response["data"].([]any)
-	if len(data) > 0 {
-		trackData := data[0].(map[string]any)
-		if errors, exists := trackData["errors"]; exists {
-			errorCode := errors.([]any)[0].(map[string]any)["code"].(float64)
-			if errorCode == 2002 {
-				logger.Debug("Track is geo-blocked in user's country: %s", user.Country)
-				return "", &GeoBlocked{Country: user.Country}
-			}
-			logger.Debug("API returned an error: %v", errors)
-			return "", fmt.Errorf("API error: %v", errors)
-		}
+// mediaAnswer is what the media service says to a request for one track.
+type mediaAnswer struct {
+	Data []mediaTrack `json:"data"`
+}
 
-		if media := trackData["media"].([]any); len(media) > 0 {
-			sources := media[0].(map[string]any)["sources"].([]any)
-			trackURL := sources[0].(map[string]any)["url"].(string)
-			logger.Debug("Track URL fetched successfully: %s", trackURL)
-			return trackURL, nil
-		}
+type mediaTrack struct {
+	Errors []mediaRefusal `json:"errors"`
+	Media  []mediaFile    `json:"media"`
+}
+
+type mediaRefusal struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type mediaFile struct {
+	Sources []mediaSource `json:"sources"`
+}
+
+type mediaSource struct {
+	URL string `json:"url"`
+}
+
+// geoBlockedCode is the media service's refusal of a track for the country
+// of the account.
+const geoBlockedCode = 2002
+
+// mediaLink reads the link of the track out of the media service's answer.
+// An answer of another shape is an error, never a crash: workers run many
+// tracks, and one strange answer must not end them all.
+func mediaLink(body []byte, format, country string) (string, error) {
+	var answer mediaAnswer
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return "", fmt.Errorf("%w: media service: %v", request.ErrBadAnswer, err)
 	}
-
-	logger.Debug("No %s media in the get_url response; Deezer does not have this format for the track.", format)
-	return "", &FormatUnavailable{Format: format}
+	if answer.Data == nil {
+		return "", fmt.Errorf("%w: media service: no data", request.ErrBadAnswer)
+	}
+	if len(answer.Data) == 0 {
+		return "", &FormatUnavailable{Format: format}
+	}
+	track := answer.Data[0]
+	if len(track.Errors) > 0 {
+		refusal := track.Errors[0]
+		if refusal.Code == geoBlockedCode {
+			return "", &GeoBlocked{Country: country}
+		}
+		return "", fmt.Errorf("the media service refused the track: %s (code %d)", refusal.Message, refusal.Code)
+	}
+	if track.Media == nil {
+		return "", fmt.Errorf("%w: media service: neither media nor a refusal", request.ErrBadAnswer)
+	}
+	// An empty list is how the service says that it has no file in this format.
+	if len(track.Media) == 0 {
+		return "", &FormatUnavailable{Format: format}
+	}
+	sources := track.Media[0].Sources
+	if len(sources) == 0 || sources[0].URL == "" {
+		return "", fmt.Errorf("%w: media service: media without a link", request.ErrBadAnswer)
+	}
+	return sources[0].URL, nil
 }
 
 // GetTrackDownloadUrl retrieves the download URL of a track based on quality.
@@ -246,7 +314,7 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 	// Attempt to get the URL with the official API.
 	url, err := GetTrackUrlFromServer(ctx, track.TRACK_TOKEN, format)
 	if err == nil && url != "" {
-		fileSize, err := utils.CheckURLFileSize(ctx, url, nil)
+		fileSize, err := mediaSize(ctx, url)
 		if err == nil && fileSize > 0 {
 			logger.Debug("Track URL obtained and verified successfully. File size: %d bytes", fileSize)
 			return &TrackDownloadUrl{
@@ -256,7 +324,10 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 			}, nil
 		}
 		logger.Debug("Failed to verify track URL or file size: %v", err)
-		primaryErr = fmt.Errorf("media URL did not verify: %v", err)
+		if err == nil {
+			err = errors.New("the media file is empty")
+		}
+		primaryErr = fmt.Errorf("media URL did not verify: %w", err)
 	} else if err != nil {
 		switch typed := err.(type) {
 		case *WrongLicense:
@@ -298,6 +369,20 @@ func GetTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int
 	return nil, legacyErr
 }
 
+// mediaSize asks the audio host how large the file behind link is. It is the
+// first call a track makes to that host, so a refusal is read like any other
+// answer of a provider: a pause keeps its deadline, an error status its number.
+func mediaSize(ctx context.Context, link string) (int64, error) {
+	size, err := utils.CheckURLFileSize(ctx, link, nil)
+	var refused *utils.StatusError
+	if errors.As(err, &refused) {
+		if typed := request.Refused(refused.Status, refused.Header); typed != nil {
+			err = typed
+		}
+	}
+	return size, err
+}
+
 // legacyTrackDownloadUrl builds the pre-media-API CDN URL and verifies it with a HEAD request.
 func legacyTrackDownloadUrl(ctx context.Context, track types.TrackType, quality int) (*TrackDownloadUrl, error) {
 	// Check if MD5_ORIGIN is empty (usually means authentication failed)
@@ -311,7 +396,7 @@ func legacyTrackDownloadUrl(ctx context.Context, track types.TrackType, quality 
 		MEDIA_VERSION: track.MEDIA_VERSION,
 	}, quality)
 	fallbackURL := fmt.Sprintf("https://e-cdns-proxy-%s.dzcdn.net/mobile/1/%s", string(track.MD5_ORIGIN[0]), filename)
-	fileSize, err := utils.CheckURLFileSize(ctx, fallbackURL, nil)
+	fileSize, err := mediaSize(ctx, fallbackURL)
 	if err != nil {
 		return nil, err
 	}

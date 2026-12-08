@@ -137,6 +137,12 @@ func Classify(err error) Class {
 		}
 		return Provider
 	}
+	// Deezer answered with an error status, or with something that is not an
+	// answer. It may work later, and it is never a sign-in problem.
+	var status *request.StatusError
+	if errors.As(err, &status) || errors.Is(err, request.ErrBadAnswer) {
+		return Provider
+	}
 	if class, ok := classifyOAuth(err); ok {
 		return class
 	}
@@ -234,6 +240,12 @@ func ProviderOf(err error) string {
 	var retrieve *oauth2.RetrieveError
 	if errors.As(err, &api) || errors.As(err, &retrieve) || errors.Is(err, spotify.ErrNoToken) {
 		return "spotify"
+	}
+	// A pause that Spotify did not ask for came from a call of the request
+	// package, and all of those go to Deezer.
+	var limited *request.RateLimitError
+	if errors.As(err, &limited) {
+		return "deezer"
 	}
 	return ""
 }

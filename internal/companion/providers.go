@@ -163,6 +163,34 @@ func spotifyAccess() (string, error) {
 	return t.Access, nil
 }
 
+// providerWait refuses a preview while the wait for its provider runs. It
+// says why the provider waits and when the wait is over.
+// never is the refusal of an item that this service does not take as it is:
+// looking it up again gives the same answer.
+type never string
+
+func (e never) Error() string { return string(e) }
+
+type providerWait struct {
+	text  string
+	until time.Time
+}
+
+func (e *providerWait) Error() string { return e.text }
+
+// waitOf returns the wait that runs for a provider at this moment, or nil. A
+// missing sign-in is no such wait: Spotify previews say so themselves, and
+// Deezer's catalogue is read without a session.
+func (s *Server) waitOf(name string) *providerWait {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	g := s.gates[name]
+	if g == nil || g.mode != "retry" || !g.next.After(s.now()) {
+		return nil
+	}
+	return &providerWait{heldMessage(g, name), g.next}
+}
+
 func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 	source, e := parseSource(raw)
 	if e != nil {
@@ -175,6 +203,11 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 		return cached, nil
 	}
 	p := Preview{Source: source, Tracks: []Track{}, At: time.Now()}
+	// While this provider's wait runs, nothing asks it. The page previews by
+	// itself for a download it holds, so this is asked for without the person.
+	if wait := s.waitOf(source.Service); wait != nil {
+		return p, wait
+	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	if source.Service == "spotify" {
@@ -237,7 +270,7 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 					p.Tracks = append(p.Tracks, spotifyTrack(m))
 				}
 				if len(p.Tracks) > 2000 {
-					return p, errors.New("Use a collection with at most 2,000 tracks.")
+					return p, never("Use a collection with at most 2,000 tracks.")
 				}
 				next := str(page, "next")
 				if next == "" {
@@ -274,7 +307,7 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 					}
 				}
 				if len(p.Tracks) > 2000 {
-					return p, errors.New("Use a collection with at most 2,000 tracks.")
+					return p, never("Use a collection with at most 2,000 tracks.")
 				}
 				next := str(page, "next")
 				if next == "" {
@@ -289,13 +322,13 @@ func (s *Server) preview(ctx context.Context, raw string) (Preview, error) {
 		}
 	}
 	if len(p.Tracks) == 0 {
-		return p, errors.New("No downloadable tracks found in this item.")
+		return p, never("No downloadable tracks found in this item.")
 	}
 	if p.Total == 0 {
 		p.Total = len(p.Tracks)
 	}
 	if p.Total != len(p.Tracks) {
-		return p, errors.New("Provider returned an incomplete collection or unsupported items. Use individual track links.")
+		return p, never("Provider returned an incomplete collection or unsupported items. Use individual track links.")
 	}
 	s.mu.Lock()
 	if len(s.previews) > 100 {

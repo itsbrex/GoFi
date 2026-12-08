@@ -147,6 +147,15 @@ func (j *Job) heldBy(g *gate, provider string, now time.Time) bool {
 	return true
 }
 
+// release takes the waiting mark off a job that no closed gate holds any
+// more: it is in the queue again. The time of its first failed try stays, so
+// its 24 hours go on if the next try fails too.
+func (j *Job) release() {
+	j.Status, j.Reason, j.Message = "queued", "", "Waiting for your Mac"
+	j.Provider, j.Attempt, j.RetryAt, j.Deadline = "", 0, nil, false
+	j.UpdatedAt = time.Now()
+}
+
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		URL string `json:"url"`
@@ -156,12 +165,12 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !regexp.MustCompile(`^[A-Za-z0-9-]{16,80}$`).MatchString(in.Key) {
-		fail(w, "A request ID is required.")
+		reject(w, "A request ID is required.")
 		return
 	}
 	source, e := parseSource(in.URL)
 	if e != nil {
-		fail(w, e.Error())
+		reject(w, e.Error())
 		return
 	}
 	s.mu.Lock()
@@ -169,7 +178,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		if j.Key == in.Key {
 			if j.Preview.Source.URL != source.URL {
 				s.mu.Unlock()
-				fail(w, "Request ID already belongs to another download.")
+				reject(w, "Request ID already belongs to another download.")
 				return
 			}
 			respond(w, 200, brief(j))
@@ -448,9 +457,10 @@ func (s *Server) clear(id string) bool {
 }
 
 // next finds the oldest waiting job that no closed gate holds. On the way it
-// marks the jobs behind a closed gate as waiting, and keeps as interrupted
-// every job that is out of automatic tries. It also says how long until a
-// gate is due, at most a minute. The caller holds s.mu.
+// marks the jobs behind a closed gate as waiting, puts those whose gate has
+// opened back into the queue, and keeps as interrupted every job that is out
+// of automatic tries. It also says how long until a gate is due, at most a
+// minute. The caller holds s.mu.
 func (s *Server) next() (*Job, time.Duration) {
 	now := s.now()
 	wait := time.Minute
@@ -468,6 +478,11 @@ func (s *Server) next() (*Job, time.Duration) {
 		}
 		g, name := s.holderLocked(j, now)
 		if g == nil {
+			// A waiting mark says that a closed gate holds the job now.
+			if j.Status != "queued" {
+				j.release()
+				changed = true
+			}
 			if ready == nil {
 				ready = j
 			}

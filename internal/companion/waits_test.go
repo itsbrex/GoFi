@@ -1,6 +1,7 @@
 package companion
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -196,6 +197,62 @@ func TestAJobWhoseGateHasOpenedIsRunNotGivenUp(t *testing.T) {
 	w.check() // The pause is over and the person looks: Deezer is fine. Its gate opens.
 	w.work()
 	same(t, "state", j.Status, "complete")
+}
+
+// A waiting mark says that a closed gate holds the job now. When the gate
+// opens, the jobs behind the one that runs are in the queue again: they do not
+// go on asking for a sign-in that was made, or naming a next try that is over.
+// A restart at that moment closes no gate again.
+func TestJobsBehindAGateThatOpenedAreInTheQueueAgain(t *testing.T) {
+	for name, c := range map[string]struct {
+		held        string
+		close, open func(w *world)
+	}{
+		"the person signed in": {"needs_auth",
+			func(w *world) { w.answer["deezer"] = map[string]any{"status": "invalid"} },
+			func(w *world) { w.answer["deezer"] = signedIn(); w.check() }},
+		"the next try is due": {"retry_wait",
+			func(w *world) { w.got = unreachedRun },
+			func(w *world) { w.pass(30 * time.Second) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			c.close(w)
+			first, second, third := w.add(deezer(1)), w.add(deezer(2)), w.add(deezer(3))
+			w.work()
+			same(t, "states while the gate is closed", states(first, second, third), []string{c.held, c.held, c.held})
+			c.open(w)
+			// The first job runs for a while. Meanwhile the others are looked at:
+			// in the service, and in its file as a restart would read it.
+			looked := false
+			w.got = func(j *Job, stage string) fetched {
+				if !looked {
+					looked = true
+					var seen [][]any
+					w.s.mu.Lock()
+					for _, behind := range []*Job{second, third} {
+						seen = append(seen, []any{behind.Status, behind.Message, behind.Provider, behind.RetryAt == nil})
+					}
+					w.s.mu.Unlock()
+					queued := []any{"queued", "Waiting for your Mac", "", true}
+					same(t, "the jobs behind the one that runs", seen, [][]any{queued, queued})
+					restarted, e := New(context.Background(), w.s.cfg)
+					if e != nil {
+						t.Fatal(e)
+					}
+					same(t, "gates a restart at this moment closes again", len(restarted.gates), 0)
+					same(t, "states after such a restart", states(restarted.jobs...), []string{"queued", "queued", "interrupted"})
+				}
+				return w.ok(j, stage)
+			}
+			w.work()
+			if !looked {
+				t.Fatal("the first job never ran")
+			}
+			same(t, "gofi runs", w.runs[len(w.runs)-3:], []string{"Song 1", "Song 2", "Song 3"})
+			same(t, "states", states(first, second, third), []string{"complete", "complete", "complete"})
+		})
+	}
 }
 
 // What the page and the phone read about a job, by name.

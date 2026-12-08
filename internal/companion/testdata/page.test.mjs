@@ -37,19 +37,22 @@ export async function settle() { for (let i = 0; i < 20; i++) await tick(); }
 
 // boot loads the page. `api(method, path, body, headers)` answers each call
 // with { status, body } (or just the body), or with 'offline'. `stored` is what
-// the browser kept from earlier visits; `storageFull` is a browser that keeps nothing.
-export async function boot({ api, stored = {}, hash = '', storageFull = false }) {
+// the browser kept from earlier visits; `storageFull` is a browser that keeps nothing
+// (a function says so anew at every write).
+// `storage` is the box of stored values itself: two pages booted with one box are
+// two open pages of one browser.
+export async function boot({ api, stored = {}, hash = '', storageFull = false, storage = new Map(Object.entries(stored)) }) {
   const nodes = new Map();
   const $ = id => { if (!nodes.has(id)) nodes.set(id, new Node(id)); return nodes.get(id); };
   for (const tab of ['download', 'library', 'activity']) $(tab + 'Tab').dataset.tab = tab;
+  $('keepLink').hidden = true; // As index.html has it: the page shows it when there is a link to keep.
   const document = Object.assign(new Node('document'), {
     getElementById: $, hidden: false, activeElement: null, documentElement: new Node('html'),
     createElement: () => new Node(), createTextNode: text => ({ text }),
     querySelectorAll: selector => (selector === '[data-tab]' ? ['download', 'library', 'activity'].map(tab => $(tab + 'Tab')) : []),
   });
   const window = Object.assign(new Node('window'), { scrollTo() {} });
-  const storage = new Map(Object.entries(stored));
-  const localStorage = { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => { if (storageFull) throw new Error('QuotaExceededError'); storage.set(key, String(value)); }, removeItem: key => { storage.delete(key); } };
+  const localStorage = { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => { if (typeof storageFull === 'function' ? storageFull() : storageFull) throw new Error('QuotaExceededError'); storage.set(key, String(value)); }, removeItem: key => { storage.delete(key); } };
   const timers = [];
   let timerID = 0;
   const calls = [];
@@ -218,13 +221,174 @@ test('when the Mac cannot be reached the download stays on this device and is sh
   assert.equal(page.$('downloadButton').disabled, true, 'a second tap cannot make a second request');
 });
 
-test('a refusal while the person is watching is shown at once and nothing is kept', async () => {
-  const page = await boot({ api: taking([], full) });
+// FI-11 at accept: the Mac could take nothing. The sender keeps the request.
+test('a download the Mac cannot take now stays on this device, says why and is sent again', async () => {
+  for (const [status, error] of [[429, 'Queue is full. Wait for a download to finish.'], [422, 'Could not save this job. Nothing was started.']]) {
+    let refusing = true;
+    const page = await boot({ api: taking([], body => (refusing ? { status, body: { error } } : accepted(body))) });
+    await save(page);
+    const [item] = pendingIn(page);
+    assert.deepEqual([item?.title, item?.error], ['Fresh', error]);
+    assert.match(card(page, 'Fresh'), /Your Mac did not take this download: /);
+    assert.match(page.$('formMessage').textContent, /saved on this device and tried again later/);
+    assert.ok(page.$('formMessage').textContent.includes(error), 'the person reads the reason of the Mac');
+    assert.equal(page.$('downloadButton').disabled, true, 'a second tap cannot make a second request');
+    // It waits a minute, then goes to the Mac again with the same key.
+    refusing = false;
+    await page.runTimer(15000);
+    assert.equal(page.sent('POST', '/jobs').length, 1, error);
+    await page.runTimer(60000);
+    await page.runTimer(15000);
+    assert.deepEqual(page.sent('POST', '/jobs').map(call => call.body.key), [item.key, item.key]);
+    assert.deepEqual(pendingIn(page), []);
+  }
+});
+
+test('a download the Mac can never take is shown at once and nothing is kept', async () => {
+  const page = await boot({ api: taking([], () => ({ status: 422, body: { error: 'Request ID already belongs to another download.', code: 'rejected' } })) });
   await save(page);
-  assert.equal(page.$('formMessage').textContent, 'Queue is full. Wait for a download to finish.');
+  assert.equal(page.$('formMessage').textContent, 'Request ID already belongs to another download.');
   assert.deepEqual(pendingIn(page), []);
   assert.doesNotMatch(page.$('jobs').innerHTML, /Fresh/);
   assert.equal(page.$('downloadButton').disabled, false);
+});
+
+// G1, web half: a link is kept when it cannot even be looked up now.
+const pasted = 'https://www.deezer.com/track/9?utm_source=share';
+async function preview(page, link = pasted) {
+  page.$('sourceURL').value = link;
+  await page.fire(page.$('linkForm'), 'submit');
+}
+
+test('a link the Mac does not answer for can be kept, and is previewed and sent when the Mac is back', async () => {
+  let up = false, previewed = false;
+  const page = await boot({ api: (...call) => (up ? mac([], (method, path, body) => {
+    if (method === 'POST' && path === '/preview') { previewed = true; return fresh; }
+    if (method === 'POST' && path === '/jobs') return previewed ? accepted(body) : { status: 422, body: { error: 'Preview this link again before downloading.', code: 'preview_required' } };
+  })(...call) : 'offline') });
+  await preview(page);
+  assert.equal(page.$('keepLink').hidden, false, 'the page offers to keep the link');
+  assert.deepEqual(pendingIn(page), [], 'nothing is kept before the person says so');
+  await page.fire(page.$('keepLink'), 'click');
+  const [item] = pendingIn(page);
+  assert.equal(item?.url, pasted);
+  assert.match(item.key, /^[A-Za-z0-9-]{16,80}$/);
+  // The card names the link: there is no title yet.
+  assert.match(card(page, 'www.deezer.com/track/9'), /Pending/);
+  assert.match(card(page, 'www.deezer.com/track/9'), /Not previewed yet/);
+  assert.match(page.$('formMessage').textContent, /Saved on this device/);
+  assert.equal(page.$('formMessage').classList.contains('success'), true);
+  assert.equal(page.$('keepLink').hidden, true);
+  assert.equal(page.$('sourceURL').value, '', 'the link is not entered a second time');
+  assert.equal(page.$('queueDot').hidden, false);
+  up = true;
+  await page.fire(page.window, 'online');
+  const request = { url: pasted, key: item.key };
+  assert.deepEqual(posts(page).slice(-3), [['/jobs', request], ['/preview', { url: pasted }], ['/jobs', request]]);
+  assert.deepEqual(pendingIn(page), []);
+});
+
+test('a link whose preview fails for a reason that can pass can be kept too', async () => {
+  for (const answer of [{ status: 422, body: { error: 'Provider unavailable. Check connections, then try again.' } }, { status: 429, body: { error: 'Spotify asked for a pause.', code: 'provider_wait', retry_at: '2026-12-06T13:00:00Z' } }]) {
+    const page = await boot({ api: mac([], (method, path) => (method === 'POST' && path === '/preview' ? answer : undefined)) });
+    await preview(page);
+    assert.ok(page.$('formMessage').textContent.startsWith(answer.body.error), 'the person reads the reason of the Mac');
+    assert.equal(page.$('keepLink').hidden, false, answer.body.error);
+  }
+});
+
+test('a link the Mac can never take, or one that is no https link, is not offered to keep', async () => {
+  const never = { status: 422, body: { error: 'Use a link from open.spotify.com or deezer.com.', code: 'rejected' } };
+  for (const [link, api] of [[pasted, mac([], (method, path) => (method === 'POST' && path === '/preview' ? never : undefined))], ['http://www.deezer.com/track/9', () => 'offline']]) {
+    const page = await boot({ api });
+    await preview(page, link);
+    assert.equal(page.$('keepLink').hidden, true, link);
+    await page.fire(page.$('keepLink'), 'click');
+    assert.deepEqual(pendingIn(page), [], link);
+  }
+});
+
+test('a link that was changed while the Mac looked it up is not offered to keep', async () => {
+  let fail;
+  const slow = new Promise(resolve => { fail = () => resolve({ status: 422, body: { error: 'Provider unavailable. Check connections, then try again.' } }); });
+  const page = await boot({ api: mac([], (method, path) => (method === 'POST' && path === '/preview' ? slow : undefined)) });
+  await preview(page);
+  page.$('sourceURL').value = 'https://www.deezer.com/track/10';
+  await page.fire(page.$('sourceURL'), 'input');
+  fail();
+  await settle();
+  assert.equal(page.$('keepLink').hidden, true, 'the answer is about a link that is no longer in the field');
+});
+
+test('what is kept is the link in the field, and only an https link', async () => {
+  const page = await boot({ api: () => 'offline' });
+  await preview(page);
+  assert.equal(page.$('keepLink').hidden, false);
+  // The field changed without a word to the page, as a browser does when it fills a form in again.
+  page.$('sourceURL').value = 'http://www.deezer.com/track/9';
+  await page.fire(page.$('keepLink'), 'click');
+  assert.deepEqual(pendingIn(page), []);
+  assert.doesNotMatch(page.$('jobs').innerHTML, /Pending/);
+});
+
+test('a kept link is listed by its address without what follows it, cut to 80 characters', async () => {
+  const long = 'https://www.deezer.com/' + 'a'.repeat(200) + '?utm_source=share#top';
+  const page = await boot({ api: () => 'offline' });
+  await preview(page, long);
+  await page.fire(page.$('keepLink'), 'click');
+  const [item] = pendingIn(page);
+  assert.equal(item?.url, long, 'the link itself is kept whole');
+  assert.equal(item.title, ('www.deezer.com/' + 'a'.repeat(200)).slice(0, 80));
+});
+
+test('a link kept in a browser that keeps nothing says that it lives in this page only', async () => {
+  const page = await boot({ storageFull: true, api: () => 'offline' });
+  await preview(page);
+  await page.fire(page.$('keepLink'), 'click');
+  assert.match(page.$('formMessage').textContent, /This browser could not save the link\. Keep this page open/);
+  assert.doesNotMatch(page.$('formMessage').textContent, /Saved on this device/);
+  assert.equal(page.$('formMessage').classList.contains('success'), false);
+  assert.match(card(page, 'www.deezer.com/track/9'), /Keep this page open/);
+});
+
+test('the offer to keep a link goes away when the link is changed or previewed', async () => {
+  let up = false;
+  const page = await boot({ api: (...call) => (up ? taking([], accepted)(...call) : 'offline') });
+  await preview(page);
+  assert.equal(page.$('keepLink').hidden, false);
+  await page.fire(page.$('sourceURL'), 'input');
+  assert.equal(page.$('keepLink').hidden, true, 'the link was changed');
+  await preview(page);
+  assert.equal(page.$('keepLink').hidden, false);
+  up = true;
+  await preview(page);
+  assert.equal(page.$('keepLink').hidden, true, 'the preview worked');
+});
+
+test('a refused preview during a wait of the provider says until when', async () => {
+  const waiting = { status: 429, body: { error: 'Spotify asked for a pause.', code: 'provider_wait', retry_at: '2026-12-06T13:00:00Z' } };
+  const page = await boot({ api: mac([], (method, path) => (method === 'POST' && path === '/preview' ? waiting : undefined)) });
+  await preview(page, 'https://open.spotify.com/track/abc2');
+  assert.match(page.$('formMessage').textContent, /^Spotify asked for a pause\. Try again after [^.]*\d[^.]*\.$/);
+  assert.doesNotMatch(page.$('formMessage').textContent, /Invalid Date/);
+});
+
+test('a kept link the Mac can never take stays listed with the reason and is not sent again', async () => {
+  const never = { status: 422, body: { error: 'Use a link from open.spotify.com or deezer.com.', code: 'rejected' } };
+  const page = await boot({ stored: waitingOnThisDevice(kept()), api: taking([], () => never) });
+  assert.match(card(page, 'Fresh'), /Your Mac cannot take this download: Use a link from open\.spotify\.com or deezer\.com\./);
+  assert.doesNotMatch(card(page, 'Fresh'), /tried again later/);
+  assert.match(card(page, 'Fresh'), /job-status warning/);
+  assert.equal(page.timers.filter(timer => timer.ms === 60000).length, 0, 'no next try is planned');
+  await page.runTimer(15000);
+  await page.runTimer(15000);
+  assert.equal(posts(page).length, 1, 'it went to the Mac once');
+  // A page opened later reads the same from the device, and sends nothing.
+  const later = await boot({ storage: page.storage, api: taking([], accepted) });
+  assert.deepEqual(posts(later), []);
+  assert.match(card(later, 'Fresh'), /Your Mac cannot take this download/);
+  await later.clickJob('forget', keptKey);
+  assert.deepEqual(pendingIn(later), []);
 });
 
 test('a pending download is sent again with the same key when the page opens', async () => {
@@ -377,6 +541,119 @@ test('a browser that keeps nothing still sends the download when the Mac is back
   await page.fire(page.window, 'online');
   assert.equal(page.sent('POST', '/jobs').length, 2);
   assert.doesNotMatch(page.$('jobs').innerHTML, /Pending/);
+});
+
+test('a download the Mac cannot take now, in a browser that keeps nothing, says that it lives in this page only', async () => {
+  const page = await boot({ storageFull: true, api: taking([], full) });
+  await save(page);
+  assert.match(page.$('formMessage').textContent, /Your Mac did not take this download: Queue is full\..* This browser could not save it: keep this page open/);
+  assert.doesNotMatch(page.$('formMessage').textContent, /saved on this device/);
+});
+
+test('a download asked for again after the Mac refused it for good is kept like any other', async () => {
+  let answer = () => ({ status: 422, body: { error: 'Request ID already belongs to another download.', code: 'rejected' } });
+  const page = await boot({ api: taking([], body => answer(body)) });
+  await save(page);
+  assert.deepEqual(pendingIn(page), []);
+  // The person asks again: the same preview, the same request. This time the Mac does not answer.
+  answer = () => 'offline';
+  await page.fire(page.$('downloadButton'), 'click');
+  assert.deepEqual(pendingIn(page).map(item => item.title), ['Fresh']);
+  answer = accepted;
+  await page.fire(page.window, 'online');
+  assert.equal(page.sent('POST', '/jobs').length, 3, 'it is sent when the Mac is back');
+  assert.deepEqual(pendingIn(page), []);
+  assert.doesNotMatch(page.$('jobs').innerHTML, /Pending/);
+});
+
+test('the reason of a refusal is kept with the download it is about, not with the others', async () => {
+  // The Mac refuses the first and is gone for the second.
+  const page = await boot({ stored: waitingOnThisDevice(kept(), other), api: taking([], body => (body.key === keptKey ? full() : 'offline')) });
+  assert.match(card(page, 'Fresh'), /Your Mac did not take this download: Queue is full\./);
+  assert.match(card(page, 'Other'), /Saved on this device\. It is sent when your Mac answers\./);
+  assert.deepEqual(pendingIn(page).map(item => item.error), ['Queue is full. Wait for a download to finish.', undefined]);
+});
+
+test('a look at the Mac that changes nothing writes nothing to the browser', async () => {
+  let writes = 0;
+  const storage = new (class extends Map { set(...entry) { writes++; return super.set(...entry); } })();
+  const page = await boot({ storage, api: mac([job()]) });
+  await page.runTimer(2500);
+  assert.ok(page.sent('GET', '/jobs').length >= 2, 'the page looked at the Mac twice');
+  assert.equal(writes, 0);
+});
+
+// The browser keeps one list for all open pages of the site.
+const otherPreview = { ...fresh, title: 'Other', source: { ...fresh.source, id: '10', url: other.url } };
+
+test('two open pages keep one list: a page that keeps a download does not lose what another page kept', async () => {
+  const storage = new Map();
+  let up = false;
+  const first = await boot({ storage, api: taking([], body => (up ? accepted(body) : 'offline')) });
+  const second = await boot({ storage, api: mac([], (method, path) => (method !== 'POST' ? undefined : path === '/preview' ? otherPreview : 'offline')) });
+  await save(second); // Kept by the second page, which is then closed. The first page is never told.
+  assert.deepEqual(pendingIn(second).map(item => item.title), ['Other']);
+  await save(first);
+  assert.deepEqual(pendingIn(first).map(item => item.title), ['Other', 'Fresh']);
+  assert.match(card(first, 'Other'), /Pending/);
+  assert.match(card(first, 'Fresh'), /Pending/);
+  // The page that is still open sends both, oldest first.
+  up = true;
+  await first.fire(first.window, 'online');
+  assert.deepEqual(first.sent('POST', '/jobs').slice(-2).map(call => call.body.url), [other.url, fresh.source.url]);
+  assert.deepEqual(pendingIn(first), []);
+});
+
+test('a page shows at once what another open page keeps, and drops it when that page has sent it', async () => {
+  const storage = new Map();
+  let up = false;
+  const watching = await boot({ storage, api: () => 'offline' });
+  const saving = await boot({ storage, api: taking([], body => (up ? accepted(body) : 'offline')) });
+  await save(saving);
+  await watching.fire(watching.window, 'storage', { key: 'gofi.pending' }); // The browser tells the other pages.
+  assert.match(card(watching, 'Fresh'), /Pending/);
+  up = true;
+  await saving.fire(saving.window, 'online');
+  assert.deepEqual(pendingIn(saving), []);
+  await watching.fire(watching.window, 'storage', { key: 'gofi.pending' });
+  assert.doesNotMatch(watching.$('jobs').innerHTML, /Fresh/);
+  assert.deepEqual(posts(watching), [], 'the page that only watched sent nothing');
+});
+
+test('a download another page has sent is not sent again by a page that was not told', async () => {
+  const storage = new Map(Object.entries(waitingOnThisDevice(kept(), other)));
+  let up = false;
+  const page = await boot({ storage, api: (...call) => (up ? taking([], accepted)(...call) : 'offline') });
+  // Another page of this browser sends the first one and takes it off the list.
+  storage.set('gofi.pending', JSON.stringify([other]));
+  up = true;
+  await page.fire(page.window, 'online');
+  assert.deepEqual(posts(page).map(([, body]) => body.key), [other.key]);
+  assert.deepEqual(pendingIn(page), []);
+});
+
+// A browser whose store holds an older list and takes no new one.
+test('a download the browser already holds is listed once when a later one cannot be written', async () => {
+  const page = await boot({ stored: waitingOnThisDevice(kept()), storageFull: true, api: mac([], (method, path) => (method !== 'POST' ? undefined : path === '/preview' ? otherPreview : 'offline')) });
+  await save(page);
+  assert.deepEqual(pendingIn(page).map(item => item.title), ['Fresh'], 'the browser took nothing new');
+  await page.fire(page.window, 'online');
+  assert.match(card(page, 'Fresh'), /Pending/);
+  assert.match(card(page, 'Other'), /Keep this page open/);
+});
+
+test('a browser that can keep the list again writes down what the page still holds, and says so', async () => {
+  let broken = true;
+  const previews = [fresh, otherPreview];
+  const page = await boot({ storageFull: () => broken, api: mac([], (method, path) => (method !== 'POST' ? undefined : path === '/preview' ? previews.shift() : 'offline')) });
+  await save(page);
+  assert.match(card(page, 'Fresh'), /Keep this page open/);
+  assert.deepEqual(pendingIn(page), []);
+  broken = false;
+  await save(page);
+  assert.deepEqual(pendingIn(page).map(item => item.title), ['Fresh', 'Other'], 'both are written down now');
+  assert.match(card(page, 'Fresh'), /Saved on this device/);
+  assert.match(page.$('formMessage').textContent, /saved on this device/i);
 });
 
 test('a Mac that is too slow to answer keeps the download on this device', async () => {

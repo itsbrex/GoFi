@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/d-fi/GoFi/internal/redact"
 	"github.com/d-fi/GoFi/internal/ui"
 	"github.com/d-fi/GoFi/logger"
 	"github.com/rs/zerolog"
@@ -52,9 +53,16 @@ You can download tracks, albums, and playlists in different qualities.`,
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		ui.Error("%v", err)
-		os.Exit(exitCodeFor(err))
+		os.Exit(report(err, ui.Error))
 	}
+}
+
+// report says why a run failed and returns its exit code. The text of an
+// error may hold a link with a session id or a signature in it, so the link
+// is cut down first.
+func report(err error, say func(format string, a ...any)) int {
+	say("%s", redact.Text(err.Error()))
+	return exitCodeFor(err)
 }
 
 func init() {
