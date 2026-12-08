@@ -24,6 +24,8 @@ AUTH_KEYS = {"DEEZER_ARL", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"}
 EXIT = {"authenticated": 0, "missing": 10, "invalid": 10, "reauth_required": 10,
         "capability_required": 11, "transport_error": 12, "rate_limited": 13,
         "provider_error": 14, "malformed_response": 14, "configuration_error": 15}
+COMMAND_EXIT = {10: "reauth_required", 11: "capability_required", 12: "transport_error",
+                13: "rate_limited", 14: "provider_error", 15: "configuration_error"}
 
 
 class AuthError(Exception):
@@ -246,6 +248,10 @@ def command_state(binary, arguments, cwd, env, runner=subprocess.run):
         return {"status": "configuration_error", "reason": "gofi_command_unavailable"}
     if result.returncode == 0:
         return {"status": "authenticated"}
+    # Current GoFi builds say what went wrong with a typed exit code.
+    if result.returncode in COMMAND_EXIT:
+        return {"status": COMMAND_EXIT[result.returncode]}
+    # Older builds exit 1 for everything; fall back to known phrases.
     output = result.stdout.lower()
     if any(x in output for x in ("unknown flag", "unknown command", "missing spotify_client", "must be set")):
         return {"status": "configuration_error", "reason": "gofi_auth_configuration"}
@@ -257,22 +263,51 @@ def command_state(binary, arguments, cwd, env, runner=subprocess.run):
         return {"status": "capability_required"}
     if any(x in output for x in ("429", "rate limit")):
         return {"status": "rate_limited"}
-    return {"status": "reauth_required", "reason": "supported_auth_command_failed"}
+    # Unknown text is not proof of a sign-in problem; never ask for a new login on a guess.
+    return {"status": "provider_error", "reason": "unclassified_command_failure"}
+
+
+def supports_env_file(binary, cwd, env, runner=subprocess.run):
+    try:
+        shown = runner([str(binary), "auth", "deezer", "--help"], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, timeout=15, check=False)
+        return "--env-file" in (shown.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def browser_candidate(binary, env, runner=subprocess.run):
-    # GoFi writes cwd/.env. Isolate that write, then validate and atomically commit.
+    # Keep the browser session out of the real .env until it is validated:
+    # GoFi saves it to a private temporary file, then replace_arl commits it.
     child_env = dict(env)
     child_env.pop("DEEZER_ARL", None)
+    child_env.pop("GOFI_ENV_FILE", None)
     with tempfile.TemporaryDirectory(prefix="gofi-session-") as directory:
-        state = command_state(binary, ["auth", "deezer", "--force"], Path(directory), child_env, runner)
+        target = Path(directory) / ".env"
+        arguments = ["auth", "deezer", "--force"]
+        if supports_env_file(binary, Path(directory), child_env, runner):
+            arguments += ["--env-file", str(target)]
+        # Older builds write cwd/.env, so the folder is isolated either way.
+        state = command_state(binary, arguments, Path(directory), child_env, runner)
         if state["status"] != "authenticated":
             return None, state
-        _, found = read_env(Path(directory) / ".env")
+        _, found = read_env(target)
         candidate = found.get("DEEZER_ARL")
         if not candidate:
             return None, {"status": "reauth_required", "reason": "browser_session_unavailable"}
         return candidate, state
+
+
+def cached_env(repo, verdict, environ=None):
+    """Environment for a run that reuses a recent `authenticated` verdict. No provider request."""
+    repo = Path(repo).expanduser().resolve()
+    _, env, _ = credentials(repo, environ)
+    if verdict.get("deezer", {}).get("recovery", "none") != "none":
+        # The exported value was stale when the verdict was made; the saved file held the valid one.
+        _, stored = read_env(repo / ".env")
+        if stored.get("DEEZER_ARL"):
+            env["DEEZER_ARL"] = stored["DEEZER_ARL"]
+    return env
 
 
 def prepare(repo, *, refresh=False, spotify=False, require_lossless=False,

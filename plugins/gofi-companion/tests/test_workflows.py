@@ -209,6 +209,8 @@ class AuthTests(unittest.TestCase):
     def test_browser_refresh_isolated_from_repo_env(self):
         original = self.env.read_bytes()
         def runner(command, *, cwd, env, **kwargs):
+            if command[-1] == "--help":  # Capability check; this build has no --env-file.
+                return SimpleNamespace(returncode=0, stdout="--force")
             self.assertEqual(command[-3:], ["auth", "deezer", "--force"])
             self.assertNotEqual(Path(cwd), self.repo)
             self.assertNotIn("DEEZER_ARL", env)

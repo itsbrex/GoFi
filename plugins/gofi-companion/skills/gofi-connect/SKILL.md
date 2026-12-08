@@ -17,7 +17,8 @@ versus CLI. Ask only if multiple reachable machines remain ambiguous.
    connection: inspect its schemas, then call `gofi.status({})`. A connection is
    usable when `binary_exists` is true and `host_id` matches the host retained
    for this workflow. Version 1.2 adds `host_id`, `request_id` and `jobs_list`;
-   use the updated host CLI if an old MCP connection lacks these fields.
+   version 1.3 adds `job_retry`, `pump`, a queue and kept job states. Use the
+   updated host CLI if an old MCP connection lacks these.
 2. If GoFi MCP is absent or its **read-only connection probe** cannot complete,
    look for local shell execution or an already authorized remote Mac executor.
    Run the installed `gofi-code-mode-cli connect` with Node 22 or 24. Verify its

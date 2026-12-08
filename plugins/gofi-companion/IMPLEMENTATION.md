@@ -1,10 +1,23 @@
-# GoFi Companion 1.2.1
+# GoFi Companion 1.3.0
 
-What changed: automatic connected-host routing, transport initialization fallback,
-host-bound request IDs and reconnectable job receipts.
-Did it work: runtime, Python, schema and package checks pass; the user confirmed
-the same verified job on a physical iPhone before and after reopening the chat.
-What's next: keep the connected Mac executor running; PR #9 tracks release status.
+What changed: a job store with a queue, worker liveness, kept `interrupted` jobs
+with `job_retry`, automatic retries with one gate per provider, a needs-auth
+hold, GoFi result files and exit codes, an optional relay folder and `pump`.
+Did it work: the offline runtime, worker, Python, schema and package checks pass.
+Not yet proven: the relay folder with a real phone, the Shortcut outbox, the
+launch agent under macOS privacy rules, and a live provider run on this version.
+What's next: the owner's phone checks in [mobile sessions](docs/mobile.md).
+
+## 1.3.0 checklist
+
+- [x] Liveness, `interrupted`, `job_retry`, one time budget, keep-awake
+- [x] Queue, duplicates, retry rules, provider gates, needs-auth hold
+- [x] Stable host ID, output folder limits, fixed errors
+- [x] Relay inbox drain behind the `relay` flag; printed launch agent template
+- [ ] Shortcut outbox and relay delivery on a physical phone (owner)
+- [ ] Live provider run on 1.3.0 (owner present)
+
+The 1.2.1 notes below describe the earlier release and its evidence.
 
 ## Mobile update checklist
 
@@ -113,3 +126,6 @@ receipts and package artifacts are local and ignored.
   prompts/private audience and confirmed the corrected check and new tarballs;
   old 1.2.0 tarballs were removed. A remote code chain on the updated host CLI
   still found the same host, one matching verified job and its original finish time.
+- Version 1.3.0 was checked offline only: fake provider and fake clock for the
+  queue, retries, gates and relay; real worker processes with a fake helper for
+  liveness; no provider request, phone or launch agent was used.
