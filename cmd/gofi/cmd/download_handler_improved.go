@@ -187,7 +187,7 @@ func (r *run) downloadResolvedTrack(ctx context.Context, track types.TrackType, 
 		seed:    trackResultFor(track),
 		resolve: func(context.Context) (types.TrackType, error) { return track, nil },
 	}
-	r.downloadBatch(ctx, []batchJob{job}, filepath.Join(downloadPath, track.ART_NAME), quality, 1, fetchTrack)
+	r.downloadBatch(ctx, []batchJob{job}, filepath.Join(downloadPath, track.ART_NAME), quality, 1, r.fetchTrack)
 }
 
 // handleSpotifyTrack handles downloading a single Spotify track.
@@ -389,7 +389,7 @@ func (r *run) downloadDeezerTracks(ctx context.Context, tracks []types.TrackType
 			resolve: func(context.Context) (types.TrackType, error) { return api.GetTrackInfo(id) },
 		})
 	}
-	r.downloadBatch(ctx, jobs, dir, quality, concurrency, fetchTrack)
+	r.downloadBatch(ctx, jobs, dir, quality, concurrency, r.fetchTrack)
 	r.printSummary()
 }
 
@@ -414,7 +414,7 @@ func (r *run) downloadSpotifyTracks(ctx context.Context, tracks []models.Track, 
 			},
 		})
 	}
-	r.downloadBatch(ctx, jobs, dir, quality, concurrency, fetchTrack)
+	r.downloadBatch(ctx, jobs, dir, quality, concurrency, r.fetchTrack)
 	r.printSummary()
 }
 
@@ -470,7 +470,7 @@ func (r *run) printSummary() {
 
 // fetchTrack makes one track present in dir: it links a copy that already
 // exists elsewhere when that is switched on, and downloads otherwise.
-func fetchTrack(ctx context.Context, track types.TrackType, dir string, quality int, bar *mpb.Bar) (trackResult, error) {
+func (r *run) fetchTrack(ctx context.Context, track types.TrackType, dir string, quality int, bar *mpb.Bar) (trackResult, error) {
 	result := trackResultFor(track)
 	filename := trackFilename(track)
 
@@ -484,7 +484,7 @@ func fetchTrack(ctx context.Context, track types.TrackType, dir string, quality 
 		return result, fmt.Errorf("failed to create download directory: %w", err)
 	}
 
-	match, linked, err := linkExistingTrackIfConfigured(dir, filename, quality)
+	match, linked, err := linkExistingTrack(r.index, dir, filename, quality)
 	if err != nil {
 		return result, err
 	}

@@ -26,6 +26,8 @@ All notable changes to GoFi are recorded here. The format follows [Keep a Change
 
 ### Changed
 
+- **Linking existing tracks scans each search folder once per run**, not once per track. With `--symlink-existing`, 100 tracks against a 40,000-file library took 27 seconds of scanning; they now take a quarter of a second.
+- **The first transfer of an album or playlist starts at once.** Track lookups run inside the workers instead of one after another before any download.
 - **Skip-existing logic in `download/download.go`** now uses `os.Lstat` and returns immediately when a target file exists (regular file, symlink, or macOS alias). Previous behavior renamed ID-based files to the new naming scheme and updated timestamps; that churn is gone — existing files are left untouched.
 - **Test suite** is offline by default. Tests that contact a provider run only with `GOFI_LIVE_TESTS=1`, and read a Deezer session from `DEEZER_ARL` only. `make test-offline` fails if any test tries to reach another host.
 - **Project documentation** consolidated into `AGENTS.md` (previously in `CLAUDE.md`). Covers build/install commands, code architecture, data flow, configuration, and conventions.
